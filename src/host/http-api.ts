@@ -31,6 +31,29 @@ export function createNexusHttpHandler(registry: CliProviderRegistry) {
       return;
     }
 
+    if (subPath === '/quota' && method === 'GET') {
+      const requestedProviderRaw = url.searchParams.get('providerId')?.trim();
+      const requestedProvider = requestedProviderRaw ? requestedProviderRaw : undefined;
+      if (requestedProvider !== undefined && !getCatalogEntryByProviderId(requestedProvider)) {
+        sendJson(res, 400, { error: `Unknown providerId: ${requestedProvider}` });
+        return;
+      }
+      const refreshRaw = url.searchParams.get('refresh')?.trim().toLowerCase();
+      const forceRefresh = refreshRaw === '1' || refreshRaw === 'true';
+      try {
+        const quota = await registry.getQuota(
+          requestedProvider as 'codex-cli' | 'claude-cli' | 'agy-cli' | undefined,
+          forceRefresh,
+        );
+        sendJson(res, 200, quota);
+      } catch (err) {
+        sendJson(res, 500, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
     if (subPath === '/config' && method === 'PUT') {
       const body = await readJsonBody(req, res);
       if (body === undefined) return;

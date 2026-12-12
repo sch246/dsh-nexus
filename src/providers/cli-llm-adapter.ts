@@ -7,9 +7,12 @@ import {
   type CliKind,
   type CliProviderId,
   type CliProviderStatus,
+  type ClaudeRateLimitObservation,
   type DiscoveredCliModel,
   type NexusProvidersConfig,
+  type NexusQuotaResponse,
   type NexusStatusResponse,
+  type ProviderQuotaSnapshot,
   type SmokeTestRequest,
   type SmokeTestResponse,
 } from '../shared/types.js';
@@ -18,6 +21,7 @@ import { probeAgyCli, runAgyStreamTurn } from './agy-driver.js';
 import { probeClaudeCli, runClaudeStreamTurn } from './claude-driver.js';
 import { probeCodexCli, runCodexStreamTurn } from './codex-driver.js';
 import type { CliProbeResult, DriverTurnContext } from './driver-types.js';
+import { ProviderQuotaService, createUnavailableQuotaSnapshot } from './quota-service.js';
 import { CliSessionManager, type CliSessionManagerOptions } from './session-manager.js';
 import {
   createLlmFailureError,
@@ -87,6 +91,7 @@ export interface CliProviderRegistryOptions {
   llm: LlmRuntimeLike;
   configStore: ConfigStore;
   drivers?: Partial<CliDriverFns>;
+  quotaService?: ProviderQuotaService;
   cacheTtlMs?: number;
   sessionManager?: CliSessionManager;
   sessionManagerOptions?: CliSessionManagerOptions;
@@ -206,6 +211,7 @@ export class CliLlmAdapter implements LlmAdapterLike {
 
 export class CliProviderRegistry {
   private readonly drivers: CliDriverFns;
+  private readonly quotaService: ProviderQuotaService;
   private readonly cacheTtlMs: number;
   private readonly log: { info?(msg: string): void; warn(msg: string): void; error(msg: string, err?: unknown): void };
   private readonly adapter: CliLlmAdapter;
@@ -222,6 +228,7 @@ export class CliProviderRegistry {
 
   constructor(private readonly options: CliProviderRegistryOptions) {
     this.drivers = { ...DEFAULT_DRIVERS, ...options.drivers };
+    this.quotaService = options.quotaService ?? new ProviderQuotaService();
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
     this.log = options.log ?? {
       warn: (msg) => console.warn(`[dsh-nexus] ${msg}`),
@@ -258,6 +265,58 @@ export class CliProviderRegistry {
 
   getRegisteredProviders(): CliProviderId[] {
     return [...this.registeredProviders];
+  }
+
+  getQuotaService(): ProviderQuotaService {
+    return this.quotaService;
+  }
+
+  recordClaudeRateLimitObservation(observation: ClaudeRateLimitObservation): ProviderQuotaSnapshot {
+    return this.quotaService.recordClaudeRateLimitObservation(observation);
+  }
+
+  async getQuota(providerId?: CliProviderId, forceRefresh = false): Promise<NexusQuotaResponse> {
+    const targets = providerId
+      ? (() => {
+          const entry = getCatalogEntryByProviderId(providerId);
+          if (!entry) {
+            throw new Error(`Unknown providerId: ${providerId}`);
+          }
+          return [entry];
+        })()
+      : [...CLI_PROVIDER_CATALOG];
+
+    const configSnap = this.config;
+    const providers = await Promise.all(
+      targets.map(async (entry): Promise<ProviderQuotaSnapshot> => {
+        const cachedProbeEntry = this.probes.get(entry.kind);
+        const currentSig = this.signatureFor(entry.kind, configSnap);
+        const cachedProbe = cachedProbeEntry?.signature === currentSig ? cachedProbeEntry.result : undefined;
+        if (entry.kind !== 'claude' && cachedProbe && !cachedProbe.installed) {
+          return createUnavailableQuotaSnapshot(
+            entry.kind,
+            cachedProbe.error || `${entry.displayName} 未检测到可用 CLI`,
+          );
+        }
+
+        const target =
+          entry.kind === 'agy'
+            ? {
+                binPath: configSnap.providers.agy.binPath || undefined,
+                envJson: configSnap.providers.agy.envJson || '',
+              }
+            : {
+                binPath: configSnap.providers[entry.kind].binPath || undefined,
+              };
+
+        return this.quotaService.getProviderQuota(entry.kind, target, { forceRefresh });
+      }),
+    );
+
+    return {
+      providers,
+      fetchedAt: Date.now(),
+    };
   }
 
   async ensureProbed(kind: CliKind, forceRefresh = false): Promise<CliProbeResult> {
@@ -357,6 +416,12 @@ export class CliProviderRegistry {
     }
 
     if (refreshTargets.length > 0) {
+      for (const kind of refreshTargets) {
+        this.quotaService.clearCache(kind);
+        if (kind === 'claude') {
+          this.quotaService.clearClaudeObservation();
+        }
+      }
       await Promise.all(refreshTargets.map((kind) => this.ensureProbed(kind, true)));
     }
     this.syncRegistration();
@@ -439,7 +504,10 @@ export class CliProviderRegistry {
     const turnContext: DriverTurnContext = {
       sessionManager: this.sessionManager,
       ...(attachments ? { attachments } : {}),
-      ...(this.options.onClaudeRateLimit ? { onClaudeRateLimit: this.options.onClaudeRateLimit } : {}),
+      onClaudeRateLimit: (event) => {
+        this.quotaService.recordClaudeRateLimitObservation(event);
+        this.options.onClaudeRateLimit?.(event);
+      },
     };
     if (kind === 'codex') {
       await this.drivers.runCodexTurn(
@@ -542,6 +610,8 @@ export class CliProviderRegistry {
         this.log.warn(`清理 CLI 热会话失败: ${String(err)}`);
       });
     }
+    this.quotaService.clearCache();
+    this.quotaService.clearClaudeObservation();
     const reg = this.registration;
     this.registration = undefined;
     this.registeredProviders = [];
@@ -571,6 +641,8 @@ export class CliProviderRegistry {
     if (this.ownsSessionManager) {
       await this.sessionManager.disposeAll();
     }
+    this.quotaService.clearCache();
+    this.quotaService.clearClaudeObservation();
   }
 
   private isEnabled(kind: CliKind, cfg: NexusProvidersConfig): boolean {

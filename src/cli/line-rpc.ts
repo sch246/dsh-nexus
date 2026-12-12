@@ -33,31 +33,31 @@ export class LineRpcChannel {
     this.rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      let raw: unknown;
+      let parsed: unknown;
       try {
-        raw = JSON.parse(trimmed);
+        parsed = JSON.parse(trimmed);
       } catch (err) {
         this.onParseError(err instanceof Error ? err : new Error(String(err)), trimmed);
         return;
       }
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         return;
       }
-      const parsed = raw as JsonRpcMessage;
-      if (parsed.id !== undefined && parsed.method === undefined) {
-        const entry = this.pending.get(parsed.id);
+      const message = parsed as JsonRpcMessage;
+      if (message.id !== undefined && message.method === undefined) {
+        const entry = this.pending.get(message.id);
         if (entry) {
-          this.pending.delete(parsed.id);
+          this.pending.delete(message.id);
           clearTimeout(entry.timer);
-          if (parsed.error) {
-            entry.reject(new Error(`RPC error (${parsed.error.code}): ${parsed.error.message}`));
+          if (message.error) {
+            entry.reject(new Error(`RPC error (${message.error.code}): ${message.error.message}`));
           } else {
-            entry.resolve(parsed.result);
+            entry.resolve(message.result);
           }
           return;
         }
       }
-      this.onMessage(parsed);
+      this.onMessage(message);
     });
     this.rl.on('close', () => {
       this.close(new Error('JSON-RPC stdout 流已关闭'));

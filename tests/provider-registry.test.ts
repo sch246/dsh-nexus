@@ -7,8 +7,14 @@ import test from 'node:test';
 import { ConfigStore } from '../src/host/config-store.js';
 import { createNexusHttpHandler } from '../src/host/http-api.js';
 import { CliProviderRegistry, toResolvedModelInfo } from '../src/providers/cli-llm-adapter.js';
+import { ProviderQuotaService } from '../src/providers/quota-service.js';
 import type { LlmAdapterLike, LlmRuntimeLike } from '../src/providers/dsh-llm-types.js';
-import { DEFAULT_PROVIDERS_CONFIG, type NexusStatusResponse, type SmokeTestResponse } from '../src/shared/types.js';
+import {
+  DEFAULT_PROVIDERS_CONFIG,
+  type NexusQuotaResponse,
+  type NexusStatusResponse,
+  type SmokeTestResponse,
+} from '../src/shared/types.js';
 
 function createFakeLlmRuntime() {
   const registered = new Map<string, LlmAdapterLike>();
@@ -207,6 +213,147 @@ test('Host HTTP API serves status, config updates, refresh, smoke test, and 400 
       const testJson = (await testRes.json()) as SmokeTestResponse;
       assert.equal(testJson.ok, true);
       assert.equal(testJson.replyPreview, 'OK');
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      registry.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Host HTTP API serves GET /api/dsh-nexus/quota without blocking initialize/status and validates providerId', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-test-http-quota-'));
+  try {
+    const store = new ConfigStore(join(dir, 'config.json'));
+    const fakeLlm = createFakeLlmRuntime();
+    let agyQuotaCalls = 0;
+    let codexQuotaCalls = 0;
+
+    const quotaService = new ProviderQuotaService({
+      runners: {
+        runAgyUsage: async () => {
+          agyQuotaCalls += 1;
+          return {
+            stdout: JSON.stringify({
+              status: 'SUCCESS',
+              command: {
+                name: 'usage',
+                data: {
+                  groups: [
+                    {
+                      name: 'Gemini Models',
+                      buckets: [
+                        {
+                          id: 'gemini-weekly',
+                          name: 'Weekly Limit Remaining',
+                          window: 'weekly',
+                          remaining_fraction: agyQuotaCalls === 1 ? 0.4 : 0.9,
+                          reset_time: '2026-12-13T02:06:31Z',
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            }),
+            stderr: '',
+            exitCode: 0,
+          };
+        },
+        runCodexAccountQuery: async () => {
+          codexQuotaCalls += 1;
+          return {
+            accountResult: { account: { type: 'apiKey' }, requiresOpenaiAuth: false },
+            rateLimitsResult: null,
+          };
+        },
+      },
+    });
+
+    const registry = new CliProviderRegistry({
+      llm: fakeLlm.llm,
+      configStore: store,
+      quotaService,
+      drivers: {
+        probeCodex: async () => ({
+          installed: true,
+          version: 'codex 1.0',
+          executable: 'codex',
+          models: [{ id: 'gpt-5.4', name: 'GPT-5.4', isDefault: true }],
+        }),
+        probeClaude: async () => ({ installed: true, version: 'claude 2.0', executable: 'claude', models: [] }),
+        probeAgy: async () => ({ installed: true, version: 'agy 1.7', executable: 'agy', models: [] }),
+      },
+    });
+
+    // initialize() must NOT invoke any quota queries
+    await registry.initialize();
+    assert.equal(agyQuotaCalls, 0);
+    assert.equal(codexQuotaCalls, 0);
+
+    const handler = createNexusHttpHandler(registry);
+    const srv = createServer((req: IncomingMessage, res: ServerResponse) => {
+      void handler(req, res);
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}/api/dsh-nexus`;
+
+    try {
+      // GET /status must NOT invoke quota queries
+      const statusRes = await fetch(`${base}/status`);
+      assert.equal(statusRes.status, 200);
+      assert.equal(agyQuotaCalls, 0);
+      assert.equal(codexQuotaCalls, 0);
+
+      // Invalid providerId -> 400
+      const badRes = await fetch(`${base}/quota?providerId=invalid-cli`);
+      assert.equal(badRes.status, 400);
+
+      // Single provider query + cache + refresh=1
+      const agyRes1 = await fetch(`${base}/quota?providerId=agy-cli`);
+      assert.equal(agyRes1.status, 200);
+      const agyJson1 = (await agyRes1.json()) as NexusQuotaResponse;
+      assert.equal(agyJson1.providers.length, 1);
+      assert.equal(agyJson1.providers[0]!.status, 'ok');
+      assert.equal(agyJson1.providers[0]!.groups[0]!.buckets[0]!.remainingPercent, 40);
+      assert.equal(agyQuotaCalls, 1);
+
+      const agyResCached = await fetch(`${base}/quota?providerId=agy-cli`);
+      const agyJsonCached = (await agyResCached.json()) as NexusQuotaResponse;
+      assert.equal(agyJsonCached.providers[0]!.cached, true);
+      assert.equal(agyQuotaCalls, 1);
+
+      const agyResRefreshed = await fetch(`${base}/quota?providerId=agy-cli&refresh=1`);
+      const agyJsonRefreshed = (await agyResRefreshed.json()) as NexusQuotaResponse;
+      assert.equal(agyJsonRefreshed.providers[0]!.groups[0]!.buckets[0]!.remainingPercent, 90);
+      assert.equal(agyQuotaCalls, 2);
+
+      // Record Claude observation and fetch all providers
+      registry.recordClaudeRateLimitObservation({
+        type: 'rate_limit_event',
+        rate_limit_info: {
+          rateLimitType: 'five_hour',
+          utilization: 0.25,
+        },
+      });
+      const allRes = await fetch(`${base}/quota`);
+      assert.equal(allRes.status, 200);
+      const allJson = (await allRes.json()) as NexusQuotaResponse;
+      assert.equal(allJson.providers.length, 3);
+      assert.equal(allJson.providers.find((p) => p.providerId === 'codex-cli')?.status, 'unsupported');
+      assert.equal(allJson.providers.find((p) => p.providerId === 'claude-cli')?.status, 'ok');
+      assert.equal(allJson.providers.find((p) => p.providerId === 'agy-cli')?.status, 'ok');
+
+      // Updating Claude config clears stale Claude rate-limit observation
+      const nextCfg = registry.getConfigSnapshot();
+      nextCfg.providers.claude.binPath = '/custom/claude';
+      await registry.updateConfig(nextCfg);
+      const claudeAfterCfgRes = await fetch(`${base}/quota?providerId=claude-cli`);
+      assert.equal(claudeAfterCfgRes.status, 200);
+      const claudeAfterCfgJson = (await claudeAfterCfgRes.json()) as NexusQuotaResponse;
+      assert.equal(claudeAfterCfgJson.providers[0]!.status, 'unavailable');
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
       registry.dispose();

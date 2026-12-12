@@ -14,6 +14,7 @@ export * from './providers/stream-emitter.js';
 export * from './providers/codex-driver.js';
 export * from './providers/claude-driver.js';
 export * from './providers/agy-driver.js';
+export * from './providers/quota-service.js';
 export * from './providers/cli-llm-adapter.js';
 export * from './host/config-store.js';
 export * from './host/http-api.js';

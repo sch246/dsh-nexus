@@ -1,6 +1,7 @@
 import type {
   CliProviderId,
   NexusProvidersConfig,
+  NexusQuotaResponse,
   NexusStatusResponse,
   SmokeTestRequest,
   SmokeTestResponse,
@@ -65,4 +66,19 @@ export function runSmokeTest(req: SmokeTestRequest): Promise<SmokeTestResponse> 
     method: 'POST',
     body: JSON.stringify(req),
   });
+}
+
+export function fetchNexusQuota(options?: {
+  providerId?: CliProviderId;
+  refresh?: boolean;
+}): Promise<NexusQuotaResponse> {
+  const params = new URLSearchParams();
+  if (options?.providerId) {
+    params.set('providerId', options.providerId);
+  }
+  if (options?.refresh) {
+    params.set('refresh', '1');
+  }
+  const qs = params.toString();
+  return requestJson<NexusQuotaResponse>(`/quota${qs ? `?${qs}` : ''}`, { method: 'GET' });
 }

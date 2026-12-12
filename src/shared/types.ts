@@ -181,3 +181,94 @@ export interface SmokeTestResponse {
   replyPreview?: string;
   error?: string;
 }
+
+export type QuotaStatus =
+  | 'ok'
+  | 'unsupported'
+  | 'unavailable'
+  | 'auth_required'
+  | 'error';
+
+export interface QuotaBucket {
+  id: string;
+  name: string;
+  description?: string;
+  window?: string;
+  windowDurationMins?: number;
+  remainingPercent: number;
+  usedPercent: number;
+  resetTime?: string;
+  resetsAtMs?: number;
+}
+
+export interface QuotaGroup {
+  id: string;
+  name: string;
+  description?: string;
+  buckets: QuotaBucket[];
+}
+
+export interface QuotaCreditsInfo {
+  unlimited?: boolean;
+  hasCredits?: boolean;
+  balance?: string;
+}
+
+export interface ProviderQuotaSnapshot {
+  providerId: CliProviderId;
+  kind: CliKind;
+  status: QuotaStatus;
+  message?: string;
+  plan?: string;
+  authType?: string;
+  credits?: QuotaCreditsInfo;
+  groups: QuotaGroup[];
+  fetchedAt: number;
+  cached?: boolean;
+}
+
+export interface NexusQuotaResponse {
+  providers: ProviderQuotaSnapshot[];
+  fetchedAt: number;
+}
+
+export interface ClaudeRateLimitWindowObservation {
+  id?: string;
+  name?: string;
+  window?: string;
+  windowDurationMins?: number;
+  window_duration_mins?: number;
+  utilization?: number;
+  usedPercent?: number;
+  used_percent?: number;
+  remainingPercent?: number;
+  remaining_percent?: number;
+  resetsAt?: number | string;
+  resets_at?: number | string;
+}
+
+export interface ClaudeRateLimitInfoPayload {
+  observedAt?: number;
+  observed_at?: number;
+  status?: string;
+  message?: string;
+  rateLimitType?: string;
+  rate_limit_type?: string;
+  utilization?: number;
+  usedPercent?: number;
+  used_percent?: number;
+  remainingPercent?: number;
+  remaining_percent?: number;
+  resetsAt?: number | string;
+  resets_at?: number | string;
+  windowDurationMins?: number;
+  window_duration_mins?: number;
+  unifiedWindows?: readonly ClaudeRateLimitWindowObservation[];
+  unified_windows?: readonly ClaudeRateLimitWindowObservation[];
+}
+
+export interface ClaudeRateLimitObservation extends ClaudeRateLimitInfoPayload {
+  type?: string;
+  session_id?: string;
+  rate_limit_info?: ClaudeRateLimitInfoPayload;
+}
