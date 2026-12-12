@@ -10,6 +10,9 @@
 
 ## 核心特性
 
+- **agy 实时上下文占用（需配套 DSH 仪表）**
+  常驻与临时请求按 ACP `usage_update` 推送绝对占用。仅作显示的 `usage` 块标记 `contextOnly: true`；最终计费块保留原始用量，并附带最近的 `contextOccupancy`。更新频率取决于 agy，不按文字增量猜测。
+
 - **原生 DSH 模型路由（`ctx.llm.registerAdapter`）**
   分别以 `codex-cli`（**Codex CLI**）、`claude-cli`（**Claude Code CLI**）、`agy-cli`（**Antigravity CLI**）注册为原生 Provider，实时同步至 DSH 模型目录。
 - **自动拉取模型列表与推理强度**

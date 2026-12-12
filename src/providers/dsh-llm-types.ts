@@ -216,7 +216,7 @@ export type StreamChunk =
   | { type: 'reasoning-delta'; index: number; text: string }
   | { type: 'tool-call-delta'; index: number; id: string; name?: string; argumentsDelta: string }
   | { type: 'block-end'; index: number; block: TextBlock | ReasoningBlock | ToolCallBlock }
-  | { type: 'usage'; usage: TokenUsage }
+  | { type: 'usage'; usage: TokenUsage; contextOnly?: true; contextOccupancy?: { used: number; size?: number } }
   | {
       type: 'finish';
       reason: FinishReason;

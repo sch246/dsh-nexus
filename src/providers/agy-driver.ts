@@ -322,8 +322,17 @@ export function extractAgyUsage(promptRes: Record<string, unknown>): TokenUsage 
 }
 
 export interface AgyUsageUpdateSnapshot {
-  readonly used?: number;
+  readonly used: number;
   readonly size?: number;
+}
+
+function readOccupancy(params: Record<string, unknown>, sessionId: string): AgyUsageUpdateSnapshot | undefined {
+  if (params.sessionId !== undefined && params.sessionId !== sessionId) return;
+  const { used, size } = asRecord(params.update);
+  if (typeof used !== 'number' || !Number.isSafeInteger(used) || used < 0) return;
+  if (size === undefined) return { used };
+  if (typeof size !== 'number' || !Number.isSafeInteger(size) || size <= 0) return;
+  return { used, size };
 }
 
 const MAX_SET_TIMEOUT_MS = 2_147_483_647;
@@ -604,13 +613,11 @@ export class AgyPersistentSession implements ManagedCliSession {
       const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
 
       if (kind === 'usage_update') {
-        const used = pickFiniteNumber(update.used);
-        const size = pickFiniteNumber(update.size);
-        if (used !== undefined || size !== undefined) {
-          this.usageUpdate = {
-            ...(used !== undefined ? { used } : {}),
-            ...(size !== undefined ? { size } : {}),
-          };
+        if (!this.inFlightPrompt || this.inFlightPrompt.settled) return;
+        const sample = readOccupancy(params, this.remoteSessionId);
+        if (sample) {
+          this.usageUpdate = sample;
+          this.activeTurn?.emitter.pushOccupancy(sample);
         }
         return;
       }
@@ -701,6 +708,7 @@ export class AgyPersistentSession implements ManagedCliSession {
     );
     const promptBlocks: readonly AgyAcpPromptBlock[] =
       typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt;
+    this.usageUpdate = undefined;
     const rawPromise = this.rpc.request(
       'session/prompt',
       {
@@ -1341,6 +1349,7 @@ async function runTurnOnPersistentSession(
     const batchPromise = session.bridge ? session.bridge.beginBatch() : undefined;
 
     if (mode === 'tool-resume') {
+      if (session.lastUsageUpdate) emitter.pushOccupancy(session.lastUsageUpdate);
       session.resumeFromToolWait();
       for (const item of resolvedToolPayloads!) {
         const delivered = session.bridge!.resolveToolCall(item.callId, item.payload);
@@ -1644,6 +1653,7 @@ async function runAgyEphemeralTurn(
   let child: ReturnType<typeof spawnCli>['child'] | undefined;
   let rpc: LineRpcChannel | undefined;
   let acpSessionId: string | undefined;
+  let promptStarted = false;
   let closing = false;
   let timedOut = false;
 
@@ -1733,7 +1743,10 @@ async function runAgyEphemeralTurn(
       if (msg.method === 'session/update' && !emitter.hasEnded) {
         const update = asRecord(params.update);
         const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
-        if (kind === 'agent_thought_chunk') {
+        if (kind === 'usage_update' && promptStarted && acpSessionId) {
+          const sample = readOccupancy(params, acpSessionId);
+          if (sample) emitter.pushOccupancy(sample);
+        } else if (kind === 'agent_thought_chunk') {
           const content = asRecord(update.content);
           if (typeof content.text === 'string' && content.text) {
             emitter.pushReasoningDelta(content.text);
@@ -1828,6 +1841,7 @@ async function runAgyEphemeralTurn(
         })
       : new Promise<void>(() => {});
 
+    promptStarted = true;
     const promptPromise = rpc.request(
       'session/prompt',
       {

@@ -15,7 +15,7 @@ type ActiveTextualBlock =
 /**
  * Push-to-pull StreamChunk AsyncIterable adhering strictly to DSH BlockAssembler invariants:
  * - balanced block-start -> deltas -> block-end
- * - optional usage immediately before terminal finish
+ * - live occupancy samples are independent of the optional final billing usage
  * - idempotent terminal finish (at most once)
  * - automatic EMPTY_RESPONSE guard if finishStop() sees zero emitted blocks
  */
@@ -103,6 +103,15 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
       this.emittedToolCallCount += 1;
       this.emittedToolCalls.push({ id: call.id, name: call.name, arguments: call.arguments });
     }
+  }
+
+  private occupancy?: { used: number; size?: number };
+
+  /** Forward absolute window readings without adding them to the billing totals. */
+  pushOccupancy(sample: { used: number; size?: number }): void {
+    if (this.ended || (this.occupancy?.used === sample.used && this.occupancy.size === sample.size)) return;
+    this.occupancy = sample;
+    this.enqueue({ type: 'usage', contextOnly: true, contextOccupancy: sample, usage: { inputTokens: 0, outputTokens: 0 } });
   }
 
   setUsage(usage: TokenUsage): void {
@@ -198,7 +207,7 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
     if (!this.pendingUsage) return;
     const usage = this.pendingUsage;
     this.pendingUsage = undefined;
-    this.enqueue({ type: 'usage', usage });
+    this.enqueue({ type: 'usage', usage, ...(this.occupancy ? { contextOccupancy: this.occupancy } : {}) });
   }
 
   private enqueue(chunk: StreamChunk): void {

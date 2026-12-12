@@ -212,6 +212,12 @@ rl.on('line', async (line) => {
       return;
     }
 
+    if (text.includes('[WAIT_FOR_USAGE]')) {
+      for (const [sessionId, used] of [['other', 99], [currentSessionId, -1], [currentSessionId, 50], [currentSessionId, 50], [currentSessionId, 0]]) {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', used, size: 500 } } });
+      }
+      return; // The parent must receive the samples before it can cancel this unfinished RPC.
+    }
     if (text.includes('[TRIGGER_ABORT]')) {
       pendingAbortPromptId = msg.id;
       send({
@@ -355,8 +361,9 @@ test('Agy persistent session reuses same PID & acpSessionId across turns, sends 
     const chunks1 = await drainChannel(ch1);
     const text1 = collectText(chunks1);
     assert.match(text1, /turn=1;model=gemini-3-flash;effort=low/);
-    assert.deepEqual(chunks1.find((c) => c.type === 'usage'), {
+    assert.deepEqual(chunks1.find((c) => c.type === 'usage' && !c.contextOnly), {
       type: 'usage',
+      contextOccupancy: { used: 200, size: 1000000 },
       usage: {
         inputTokens: 150,
         outputTokens: 30,
@@ -392,8 +399,9 @@ test('Agy persistent session reuses same PID & acpSessionId across turns, sends 
     const chunks2 = await drainChannel(ch2);
     const text2 = collectText(chunks2);
     assert.match(text2, /turn=2;model=gemini-3-flash;effort=high/);
-    assert.deepEqual(chunks2.find((c) => c.type === 'usage'), {
+    assert.deepEqual(chunks2.find((c) => c.type === 'usage' && !c.contextOnly), {
       type: 'usage',
+      contextOccupancy: { used: 400, size: 1000000 },
       usage: {
         inputTokens: 40,
         outputTokens: 25,
@@ -820,3 +828,35 @@ test('Agy session destroys dirty sessions on error, abort, stopSequence truncati
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+for (const persistent of [true, false]) {
+  test(`agy streams distinct context readings before RPC settlement (persistent=${persistent})`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'nexus-live-'));
+    const manager = new CliSessionManager();
+    const controller = new AbortController();
+    const channel = new StreamChunkChannel();
+    const script = await createMockScript(dir, 'mock.mjs', buildMockAgyReuseScript(join(dir, 'log')));
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const run = runAgyStreamTurn({
+      provider: 'agy-cli', model: 'gemini-3-flash', signal: controller.signal,
+      ...(persistent ? { sessionId: 'live' } : {}),
+      messages: [{ role: 'user', content: '[WAIT_FOR_USAGE]' }],
+    }, script, '', 8000, channel, { sessionManager: manager });
+    try {
+      const it = channel[Symbol.asyncIterator]();
+      for (const used of [50, 0]) {
+        assert.deepEqual((await it.next()).value, {
+          type: 'usage', contextOnly: true, contextOccupancy: { used, size: 500 },
+          usage: { inputTokens: 0, outputTokens: 0 },
+        });
+        assert.equal(channel.hasEnded, false);
+      }
+    } finally {
+      clearTimeout(timeout);
+      controller.abort();
+      await run;
+      await manager.disposeAll();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}

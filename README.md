@@ -10,6 +10,9 @@ Once enabled, their live-discovered models and reasoning effort levels appear di
 
 ## Highlights
 
+- **Live agy context occupancy (requires the matching DSH meter)**
+  Persistent and ephemeral prompts forward absolute ACP `usage_update` readings. Display-only `usage` chunks carry `contextOnly: true`; the final billing chunk retains its original totals alongside the latest `contextOccupancy`. Updates follow agy notifications, not text estimates.
+
 - **Native DSH Provider Architecture (`ctx.llm.registerAdapter`)**
   Exposes `codex-cli` (**Codex CLI**), `claude-cli` (**Claude Code CLI**), and `agy-cli` (**Antigravity CLI**) alongside native DSH providers.
 - **Live Model & Reasoning Effort Discovery**
