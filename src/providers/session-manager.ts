@@ -261,6 +261,8 @@ export interface FailedToolBatchInfo {
 }
 
 export interface SessionTurnOutcome {
+  /** An unsent continuation may leave the previous, already committed turn intact. */
+  readonly preserveCommit?: boolean;
   readonly keepSession: boolean;
   readonly assistantOutput?: AssistantMessageSummary;
   readonly awaitingToolCallIds?: readonly string[];
@@ -533,7 +535,10 @@ export class CliSessionManager {
         && session.isAlive()
         && this.entries.get(key)?.session === session;
 
-      if (canKeep && activeEntry) {
+      if (canKeep && outcome?.preserveCommit && plan.kind === 'continue') {
+        return;
+      }
+      if (canKeep && activeEntry && !outcome?.preserveCommit) {
         activeEntry.commitState = {
           sessionSignature: session.sessionSignature,
           committedInputFingerprints: plan.nextCommittedPrefix,

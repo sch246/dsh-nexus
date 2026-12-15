@@ -1171,6 +1171,22 @@ async function createAgyPersistentSession(params: {
   }
 }
 
+// AGY transcripts have shown truncation after 192,000 UTF-8 bytes. This is a
+// conservative per-input guard, independent of the model's token window.
+const AGY_TEXT_LIMIT_BYTES = 192_000;
+
+function agyInputError(blocks: readonly AgyAcpPromptBlock[]): string | undefined {
+  let bytes = 0;
+  let textBlocks = 0;
+  for (const block of blocks) {
+    if (block.type !== 'text') continue;
+    if (textBlocks++ > 0) bytes += 1; // Reserve a newline between text blocks.
+    bytes += Buffer.byteLength(block.text, 'utf8');
+  }
+  if (bytes <= AGY_TEXT_LIMIT_BYTES) return;
+  return `AGY 本次输入的文本共 ${bytes} 字节，超过 ${AGY_TEXT_LIMIT_BYTES} 字节的安全上限。为避免末尾指令被截断，已停止发送。请缩短输入或工具输出、手动压缩历史，或切换到其他提供方后重试。`;
+}
+
 function buildAgyPromptBlocks(
   built: BuiltMultimodalTurnInput,
   systemPrompt?: string,
@@ -1272,6 +1288,19 @@ async function runTurnOnPersistentSession(
       session.abortInFlight('Request aborted before resuming Antigravity tool call');
       emitter.finishAborted('Request aborted before resuming Antigravity tool call');
       return { keepSession: false };
+    }
+
+    // Check the whole batch before resolving any MCP call. The last payload
+    // also contains follow-up messages that arrived during tool execution.
+    for (const { payload } of resolvedToolPayloads) {
+      const reason = agyInputError(payload.content);
+      if (reason) {
+        emitter.finishError('INVALID_REQUEST', reason);
+        return {
+          keepSession: false,
+          failedToolBatch: { callIds: parsedTools.map((tool) => tool.callId), reason },
+        };
+      }
     }
 
     const recheck = session.validateToolResume(parsedTools);
@@ -1419,6 +1448,12 @@ async function runTurnOnPersistentSession(
         mode === 'cold' ? systemPrompt : undefined,
       );
 
+      const reason = agyInputError(promptBlocks);
+      if (reason) {
+        session.bridge?.cancelActiveBatch(reason);
+        emitter.finishError('INVALID_REQUEST', reason);
+        return { keepSession: mode === 'continue', preserveCommit: true };
+      }
       session.startPrompt(promptBlocks, timeoutMs);
     }
 
@@ -1902,6 +1937,11 @@ async function runAgyEphemeralTurn(
       return;
     }
     const promptBlocks = buildAgyPromptBlocks(builtPrompt, systemPrompt);
+    const reason = agyInputError(promptBlocks);
+    if (reason) {
+      emitter.finishError('INVALID_REQUEST', reason);
+      return;
+    }
 
     const abortRace = new Promise<void>((resolveAbort) => {
       if (abortController.signal.aborted) {

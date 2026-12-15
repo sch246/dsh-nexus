@@ -614,3 +614,114 @@ test('offloaded user images do not invoke AttachmentStore.readImageRequest and f
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+function assertOversize(chunks: readonly StreamChunk[]): void {
+  assert.equal(chunks.length, 1);
+  const last = chunks[0];
+  assert.ok(last.type === 'finish' && last.reason.kind === 'error');
+  assert.equal(last.reason.failure.code, 'INVALID_REQUEST');
+  assert.match(last.reason.failure.message, /192000.*压缩历史/);
+  assert.doesNotMatch(last.reason.failure.message, /PRIVATE/);
+}
+
+test('AGY checks UTF-8 bytes of the actual delta and keeps the previous turn after a rejected continuation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-agy-limit-'));
+  const logFile = join(dir, 'events.jsonl');
+  const manager = new CliSessionManager();
+  try {
+    const mock = await createMockScript(dir, 'mock.mjs', buildMockAgyMultimodalScript(logFile));
+    const run = async (messages: RequestMessage[], reasoningEffort?: string) => {
+      const channel = new StreamChunkChannel();
+      await runAgyStreamTurn(
+        { provider: 'agy-cli', model: 'gemini-3-flash', sessionId: 'limit', messages, reasoningEffort },
+        mock, '', 10_000, channel, { sessionManager: manager },
+      );
+      return drainChannel(channel);
+    };
+    const first: RequestMessage = { role: 'user', content: '中'.repeat(64_000) };
+    const reply = collectText(await run([first], 'high'));
+    assert.equal(reply, 'received-blocks=1;images=0');
+    const history: RequestMessage[] = [first, { role: 'assistant', content: reply }];
+    assertOversize(await run([...history, { role: 'user', content: '中'.repeat(64_000) + 'x' }]));
+    assert.equal(collectText(await run([...history, { role: 'user', content: 'short' }])), reply);
+    const prompts = (await readEventLogs(logFile)).filter((entry) => entry.event === 'session/prompt');
+    assert.equal(prompts.length, 2);
+    assert.equal(prompts[0].sessionId, prompts[1].sessionId);
+    assert.deepEqual(prompts[1].prompt, [{ type: 'text', text: 'short' }]);
+  } finally {
+    await manager.disposeAll();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('AGY blocks oversized cold replay, system instructions and ephemeral multimodal text before ACP prompt', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-agy-limit-'));
+  const logFile = join(dir, 'events.jsonl');
+  const manager = new CliSessionManager();
+  try {
+    const mock = await createMockScript(dir, 'mock.mjs', buildMockAgyMultimodalScript(logFile));
+    const attachments: AttachmentStoreLike = {
+      async readImageRequest() { return { data: new Uint8Array(200_000), mediaType: 'image/png' }; },
+    };
+    const run = async (messages: RequestMessage[], system?: string, sessionId?: string) => {
+      const channel = new StreamChunkChannel();
+      await runAgyStreamTurn(
+        { provider: 'agy-cli', model: 'gemini-3-flash', messages, sessionId, system },
+        mock, '', 10_000, channel, { sessionManager: manager, attachments },
+      );
+      return drainChannel(channel);
+    };
+    assertOversize(await run([
+      { role: 'user', content: 'a'.repeat(150_000) },
+      { role: 'assistant', content: 'b'.repeat(150_000) },
+      { role: 'user', content: 'PRIVATE follow-up' },
+    ], undefined, 'cold'));
+    assertOversize(await run([{ role: 'user', content: 'c'.repeat(191_999) }], 'PRIVATE', 'system'));
+    const image = { type: 'image' as const, attachment: { id: 'large' } };
+    assertOversize(await run([{ role: 'user', content: [
+      { type: 'text', text: '中'.repeat(32_000) }, image, { type: 'text', text: '文'.repeat(32_000) },
+    ] }]));
+    const ok = await run([{ role: 'user', content: [image, { type: 'text', text: 'short' }] }]);
+    assert.equal(collectText(ok), 'received-blocks=2;images=1');
+    const prompts = (await readEventLogs(logFile)).filter((entry) => entry.event === 'session/prompt');
+    assert.equal(prompts.length, 1);
+  } finally {
+    await manager.disposeAll();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('AGY checks trailing instructions together with MCP output and never replays rejected tools', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-agy-limit-'));
+  const logFile = join(dir, 'events.jsonl');
+  const manager = new CliSessionManager();
+  try {
+    const mock = await createMockScript(dir, 'mock.mjs', buildMockAgyMultimodalScript(logFile));
+    const run = async (messages: RequestMessage[]) => {
+      const channel = new StreamChunkChannel();
+      await runAgyStreamTurn({
+        provider: 'agy-cli', model: 'gemini-3-flash', sessionId: 'tool-limit', messages,
+        tools: [{ name: 'take_screenshot', description: 'Capture', parameters: { type: 'object' } }],
+      }, mock, '', 10_000, channel, { sessionManager: manager });
+      return drainChannel(channel);
+    };
+    const user: RequestMessage = { role: 'user', content: '[CALL_SCREENSHOT_TOOL]' };
+    const [call] = collectToolCalls(await run([user]));
+    assert.ok(call);
+    const result: RequestMessage[] = [
+      user, { role: 'assistant', content: [call] },
+      { role: 'tool', toolCallId: call.id, content: 't'.repeat(191_999) },
+      { role: 'user', content: 'PRIVATE' },
+    ];
+    assertOversize(await run(result));
+    const retry = (await run(result)).at(-1);
+    assert.ok(retry?.type === 'finish' && retry.reason.kind === 'error');
+    const logs = await readEventLogs(logFile);
+    assert.equal(logs.filter((entry) => entry.event === 'session/new').length, 1);
+    assert.equal(logs.filter((entry) => entry.event === 'session/prompt').length, 1);
+    assert.ok(!logs.some((entry) => entry.mcpResult?.content?.some((item) => item.text?.includes('PRIVATE'))));
+  } finally {
+    await manager.disposeAll();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

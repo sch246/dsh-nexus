@@ -49,6 +49,10 @@ Configuration persists atomically at `$DSH_HOME/dsh-nexus-providers.json` (defau
 
 ---
 
+## AGY text limit
+
+AGY transcripts have shown truncation at 192,000 UTF-8 bytes. Nexus uses this as a safety limit for each prompt and each tool result. A cold start includes the system instructions and replayed history. A continuation counts only the new input. Nexus reserves one newline between text blocks and excludes binary image data. If the text exceeds the limit, Nexus stops before sending it and leaves the history intact. Shorten the input or tool output, compact the history manually, or switch providers.
+
 ## Development
 
 ```bash
