@@ -1,4 +1,5 @@
 import type { CliKind } from '../shared/types.js';
+import { AgyPrefixIndex } from './agy-prefix.js';
 import { createLlmFailureError, type GenerateOptions, type RequestMessage } from './dsh-llm-types.js';
 import {
   computeMessageFingerprints,
@@ -272,6 +273,12 @@ export interface RunWithSessionParams<TSession extends ManagedCliSession> {
   readonly sessionSignature: string;
   readonly toolDirectiveMode?: 'handoff' | 'native' | 'none';
   readonly createSession: () => Promise<TSession>;
+  /** Called under the session lock, before a cold start. */
+  readonly recoverPrefix?: (input: {
+    readonly fingerprints: readonly string[];
+    readonly messages: readonly RequestMessage[];
+    readonly reason?: SessionRebuildReason;
+  }) => Promise<{ session: TSession; count: number } | undefined>;
   readonly runTurn: (ctx: {
     readonly session: TSession;
     readonly mode: 'cold' | 'continue' | 'tool-resume';
@@ -319,6 +326,7 @@ interface FailedToolBatchRecord {
 }
 
 export class CliSessionManager {
+  readonly agyPrefixes = new AgyPrefixIndex();
   private readonly maxSessions: number;
   private readonly idleTtlMs: number;
   private readonly awaitingToolIdleTtlMs: number;
@@ -439,6 +447,7 @@ export class CliSessionManager {
       let session: TSession;
       let mode: 'cold' | 'continue' | 'tool-resume';
       let rebuildReason: SessionRebuildReason | undefined;
+      let deltaMessages = plan.deltaMessages;
 
       if (plan.kind === 'continue' || plan.kind === 'tool-resume') {
         if (!existingEntry) {
@@ -454,23 +463,33 @@ export class CliSessionManager {
           this.toolResumes += 1;
         }
       } else {
+        const pending = existingEntry?.commitState.awaitingToolCallIds.length;
+        if (pending && params.recoverPrefix) {
+          throw createLlmFailureError('TRANSPORT', 'Cannot branch while a tool batch awaits its original results');
+        }
         if (existingEntry) {
           this.entries.delete(key);
           await safeDispose(existingEntry.session);
         }
-        if (plan.kind === 'rebuild') {
+        await this.evictIfNeeded(key);
+        rebuildReason = plan.kind === 'rebuild' ? plan.reason : undefined;
+        const restored = await params.recoverPrefix?.({
+          fingerprints, messages: nonSystemMessages, reason: rebuildReason,
+        });
+        if (restored) {
+          this.hits += 1;
+          deltaMessages = nonSystemMessages.slice(restored.count);
+        } else if (plan.kind === 'rebuild') {
           this.rebuilds += 1;
-          rebuildReason = plan.reason;
         } else {
           this.coldStarts += 1;
         }
-        await this.evictIfNeeded(key);
-        session = await params.createSession();
+        session = restored?.session ?? await params.createSession();
         if (this.disposed) {
           await safeDispose(session);
           throw createDisposedError();
         }
-        mode = 'cold';
+        mode = restored ? 'continue' : 'cold';
         this.entries.set(key, {
           session,
           commitState: {
@@ -491,7 +510,7 @@ export class CliSessionManager {
           session,
           mode,
           ...(rebuildReason ? { rebuildReason } : {}),
-          deltaMessages: plan.deltaMessages,
+          deltaMessages,
           toolMessages: plan.kind === 'tool-resume' ? plan.toolMessages : [],
           trailingMessages: plan.kind === 'tool-resume' ? plan.trailingMessages : [],
           nonSystemMessages,
@@ -548,6 +567,7 @@ export class CliSessionManager {
   }
 
   async invalidateByKind(kind: CliKind): Promise<void> {
+    if (kind === 'agy') this.agyPrefixes.clear();
     const victims: ManagedCliSession[] = [];
     for (const [key, entry] of this.entries.entries()) {
       if (entry.session.kind === kind) {
@@ -566,6 +586,7 @@ export class CliSessionManager {
   }
 
   async invalidateSession(providerId: string, sessionId: string): Promise<void> {
+    if (providerId === 'agy-cli') this.agyPrefixes.clear();
     const key = CliSessionManager.makeSessionKey(providerId, sessionId);
     const entry = this.entries.get(key);
     if (!entry) return;
@@ -621,6 +642,7 @@ export class CliSessionManager {
       this.sweepTimer = undefined;
     }
     this.failedToolBatches.clear();
+    this.agyPrefixes.clear();
     const all = [...this.entries.values()].map((entry) => entry.session);
     this.entries.clear();
     await Promise.all(all.map((session) => safeDispose(session)));

@@ -1,0 +1,5 @@
+# Optional web profile override. Remove this entry to follow the chat model.
+- id: session-title-llm
+  config:
+    provider: deepseek-official
+    model: deepseek-flash

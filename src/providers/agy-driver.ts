@@ -27,6 +27,7 @@ import {
   type MultimodalPart,
 } from './image-loader.js';
 import {
+  computeMessageFingerprints,
   computeStableHash,
   computeToolsFingerprint,
   createStopSequenceFilter,
@@ -35,6 +36,7 @@ import {
 } from './prompt-serializer.js';
 import { CliSessionManager, type ManagedCliSession, type SessionTurnOutcome } from './session-manager.js';
 import type { StreamChunkChannel } from './stream-emitter.js';
+import { canCheckpoint } from './agy-prefix.js';
 import {
   parseToolResultMessage,
   toMcpToolResultPayload,
@@ -400,6 +402,26 @@ export class AgyPersistentSession implements ManagedCliSession {
   readonly sessionId: string;
   readonly remoteSessionId: string;
   readonly pid: number | undefined;
+  private forkEnabled: boolean;
+  private continuations = 0;
+
+  async snapshot(): Promise<string | undefined> {
+    // Preserve the first two verified boundaries, then one in eight.
+    const n = this.continuations++;
+    if (!this.forkEnabled || (n > 1 && n % 8 !== 0)) return;
+    try {
+      const { sessionId } = await this.rpc.request('session/fork', {
+        sessionId: this.remoteSessionId, cwd: this.tempDir, mcpServers: [],
+      }, 5000);
+      if (typeof sessionId === 'string' && sessionId.trim() && sessionId !== this.remoteSessionId) {
+        return sessionId;
+      }
+    } catch {
+      // No prompt was sent. Keep the original session and suppress repeated RPC failures.
+    }
+    this.forkEnabled = false;
+    return;
+  }
   readonly sessionSignature: string;
   readonly tempDir: string;
   readonly bridge: BridgeToolServer | undefined;
@@ -434,6 +456,7 @@ export class AgyPersistentSession implements ManagedCliSession {
     readonly bridge: BridgeToolServer | undefined;
     readonly stderrTail: TailRingBuffer;
     readonly latestSessionRes: Record<string, unknown>;
+    readonly forkEnabled: boolean;
     readonly currentModel?: string;
     readonly currentEffort?: string;
   }) {
@@ -448,6 +471,7 @@ export class AgyPersistentSession implements ManagedCliSession {
     this.bridge = params.bridge;
     this.stderrTail = params.stderrTail;
     this.latestSessionRes = params.latestSessionRes;
+    this.forkEnabled = params.forkEnabled;
     this.currentModel = params.currentModel;
     this.currentEffort = params.currentEffort;
   }
@@ -609,6 +633,7 @@ export class AgyPersistentSession implements ManagedCliSession {
     }
 
     if (msg.method === 'session/update') {
+      if (params.sessionId !== undefined && params.sessionId !== this.remoteSessionId) return;
       const update = asRecord(params.update);
       const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
 
@@ -852,6 +877,8 @@ export class AgyPersistentSession implements ManagedCliSession {
           latestConfigOptions = asRecord(modelRes).configOptions;
           this.latestSessionRes = { ...this.latestSessionRes, configOptions: latestConfigOptions };
         }
+        const selected = findAcpConfigOption(asRecord(modelRes).configOptions, 'model')?.currentValue;
+        if (selected && selected !== resolvedBaseModel) return false;
         this.currentModel = resolvedBaseModel;
 
         const latestThought = findAcpThoughtConfigOption(latestConfigOptions);
@@ -938,6 +965,7 @@ export class AgyPersistentSession implements ManagedCliSession {
 }
 
 async function createAgyPersistentSession(params: {
+  readonly forkFrom?: string;
   readonly providerId: string;
   readonly sessionId: string;
   readonly sessionSignature: string;
@@ -1056,7 +1084,7 @@ async function createAgyPersistentSession(params: {
       () => {},
     );
 
-    await Promise.race([
+    const handshake = await Promise.race([
       rpc.request(
         'initialize',
         {
@@ -1081,13 +1109,17 @@ async function createAgyPersistentSession(params: {
         ]
       : [];
 
+    const fork = asRecord(asRecord(handshake.agentCapabilities).sessionCapabilities).fork;
+    const forkEnabled = !!fork && typeof fork === 'object' && !Array.isArray(fork);
+    if (params.forkFrom && !forkEnabled) throw new Error('ACP fork unavailable');
+
     const sessionRes = await Promise.race([
       rpc.request(
-        'session/new',
+        params.forkFrom ? 'session/fork' : 'session/new',
         {
           cwd: tempDir,
           mcpServers,
-          ...(params.model ? { model: params.model } : {}),
+          ...(params.forkFrom ? { sessionId: params.forkFrom } : { model: params.model }),
         },
         initTimeoutMs,
       ),
@@ -1096,8 +1128,8 @@ async function createAgyPersistentSession(params: {
     ]);
 
     const acpSessionId = typeof sessionRes.sessionId === 'string' ? sessionRes.sessionId : undefined;
-    if (!acpSessionId) {
-      throw new Error('agy acp 未返回 sessionId。');
+    if (!acpSessionId?.trim() || acpSessionId === params.forkFrom) {
+      throw new Error('agy acp 未返回独立的 sessionId。');
     }
 
     const applied = await Promise.race([
@@ -1116,6 +1148,7 @@ async function createAgyPersistentSession(params: {
       tempDir,
       bridge,
       stderrTail,
+      forkEnabled,
       latestSessionRes: applied.sessionRes,
       currentModel: applied.model,
       currentEffort: applied.effort,
@@ -1553,10 +1586,23 @@ export async function runAgyStreamTurn(
   }
 
   const sessionManager = turnContext?.sessionManager;
-  if (!sessionManager) {
-    await runAgyEphemeralTurn(options, binPath, envCheck.env, timeoutMs, emitter, turnContext);
-    return;
-  }
+  const trace = (fields: Record<string, unknown>) => {
+    try {
+      turnContext?.logSession?.(JSON.stringify({
+        event: 'agy.turn', session: computeStableHash(options.sessionId ?? '').slice(0, 16),
+        model: options.model, effort: options.reasoningEffort,
+        finish: emitter.getEmittedSummary().finishKind, usage: emitter.finalUsage, ...fields,
+      }));
+    } catch { /* diagnostics must not affect the turn */ }
+  };
+  const isolated = async () => {
+    try {
+      await runAgyEphemeralTurn(options, binPath, envCheck.env, timeoutMs, emitter, turnContext);
+    } finally {
+      trace({ mode: 'isolated', reason: options.purpose === 'session-title' ? 'title' : 'auxiliary' });
+    }
+  };
+  if (!sessionManager) return isolated();
 
   const command = resolveAgyCommand(binPath);
   const { systemPrompt } = extractSystemAndMessages(options, {
@@ -1570,8 +1616,18 @@ export async function runAgyStreamTurn(
     toolsFingerprint: computeToolsFingerprint(options.tools),
   });
 
+  const scope = computeStableHash([options.provider, options.sessionId, sessionSignature,
+    options.model, options.reasoningEffort, process.env.DSH_HOME, process.env.HOME]);
+  const index = sessionManager.agyPrefixes;
+  const open = (forkFrom?: string) => createAgyPersistentSession({
+    forkFrom, providerId: options.provider, sessionId: options.sessionId!.trim(),
+    sessionSignature, command, envOverride: envCheck.env, model: options.model,
+    reasoningEffort: options.reasoningEffort, tools: options.tools, timeoutMs, signal: options.signal,
+  });
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let needsRebuildRetry = false;
+    let forked = false;
+    let forkFailed = false;
 
     try {
       await sessionManager.runWithSession<AgyPersistentSession>({
@@ -1579,19 +1635,22 @@ export async function runAgyStreamTurn(
         options,
         sessionSignature,
         toolDirectiveMode: 'native',
-        createSession: () =>
-          createAgyPersistentSession({
-            providerId: options.provider,
-            sessionId: options.sessionId!.trim(),
-            sessionSignature,
-            command,
-            envOverride: envCheck.env,
-            model: options.model,
-            reasoningEffort: options.reasoningEffort,
-            tools: options.tools,
-            timeoutMs,
-            signal: options.signal,
-          }),
+        createSession: () => open(),
+        recoverPrefix: async ({ fingerprints, messages, reason }) => {
+          if (attempt || options.signal?.aborted || reason === 'tool_mismatch') return;
+          const hit = index.match(scope, fingerprints);
+          if (!hit || !canCheckpoint(messages.slice(0, hit.count))) return;
+          try {
+            const session = await open(hit.nativeId);
+            forked = true;
+            return { session, count: hit.count };
+          } catch (err) {
+            if (options.signal?.aborted) throw err;
+            index.forget(scope, hit.digest);
+            forkFailed = true;
+            return;
+          }
+        },
         runTurn: async (ctx) => {
           if (ctx.mode === 'continue') {
             const switched = await ctx.session.hotSwitchModelAndEffort(
@@ -1604,12 +1663,33 @@ export async function runAgyStreamTurn(
               return { keepSession: false };
             }
           }
-          return runTurnOnPersistentSession(ctx, options, timeoutMs, emitter, turnContext);
+          const count = ctx.nonSystemMessages.length - ctx.deltaMessages.length;
+          let saved = false;
+          if (ctx.mode === 'continue' && !forked && index.canSave(scope) && !options.signal?.aborted) {
+            const prefix = ctx.nonSystemMessages.slice(0, count);
+            if (canCheckpoint(prefix)) {
+              const id = await ctx.session.snapshot();
+              if (id && ctx.session.isAlive() && !options.signal?.aborted) {
+                index.save(scope, id, computeMessageFingerprints(prefix));
+                saved = true;
+              }
+            }
+          }
+          try {
+            return await runTurnOnPersistentSession(ctx, options, timeoutMs, emitter, turnContext);
+          } finally {
+            trace({
+              mode: forked ? 'fork' : ctx.mode, matchedMessages: count, saved,
+              reason: forkFailed ? 'fork_failed' : attempt ? 'model_switch' : ctx.rebuildReason,
+              remote: computeStableHash(ctx.session.remoteSessionId).slice(0, 16),
+            });
+          }
         },
-        runEphemeral: () => runAgyEphemeralTurn(options, binPath, envCheck.env, timeoutMs, emitter, turnContext),
+        runEphemeral: isolated,
       });
     } catch (err) {
       if (!emitter.hasEnded) {
+        trace({ mode: 'failed', reason: options.signal?.aborted ? 'aborted' : 'session_error' });
         if (isLlmFailureError(err)) {
           emitter.finishError(err.failure.code, err.failure.message);
         } else if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
@@ -1943,12 +2023,14 @@ async function applyAgyModelAndEffort(
         10_000,
       );
       appliedModel = plan.modelConfigStep.value;
+      const selected = findAcpConfigOption(asRecord(res).configOptions, 'model')?.currentValue;
+      if (selected && selected !== appliedModel) throw new Error('Unexpected model');
       if (Array.isArray(asRecord(res).configOptions)) {
         latestConfigOptions = asRecord(res).configOptions;
         latestSessionRes = { ...latestSessionRes, configOptions: latestConfigOptions };
       }
     } catch {
-      // keep session default if set_config_option fails
+      throw new Error('Antigravity rejected the requested model');
     }
   } else if (resolvedBaseModel && resolvedBaseModel === initialModelConfig?.currentValue) {
     appliedModel = resolvedBaseModel;
@@ -1997,7 +2079,7 @@ async function applyAgyModelAndEffort(
         latestSessionRes = { ...latestSessionRes, model: plan.legacySetModelId };
       }
     } catch {
-      // ignore legacy set_model failure
+      throw new Error('Antigravity rejected the requested model');
     }
   }
 

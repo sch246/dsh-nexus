@@ -133,7 +133,7 @@ rl.on('line', async (line) => {
         protocolVersion: 1,
         agentCapabilities: {
           promptCapabilities: { image: true },
-          sessionCapabilities: {},
+          sessionCapabilities: process.env.MOCK_FORK ? { fork: {} } : {},
         },
         _meta: { antigravity: { systemPrompt: { append: true } } },
       },
@@ -141,6 +141,20 @@ rl.on('line', async (line) => {
     return;
   }
 
+  if (msg.method === 'session/fork') {
+    const snapshot = msg.params.sessionId === currentSessionId;
+    const id = 'fork_' + process.pid + '_' + (++sessionCounter);
+    logEvent({ event: snapshot ? 'snapshot' : 'fork', sessionId: msg.params.sessionId, value: id });
+    if (!snapshot && process.env.MOCK_FORK === 'reject') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'fork unsupported' } });
+      return;
+    }
+    if (!snapshot) currentSessionId = id;
+    send({ jsonrpc: '2.0', id: msg.id, result: {
+      sessionId: id, configOptions: buildConfigOptions(activeModel, activeEffort),
+    } });
+    return;
+  }
   if (msg.method === 'session/new') {
     sessionCounter += 1;
     currentSessionId = 'acp_' + process.pid + '_' + sessionCounter;
@@ -173,7 +187,7 @@ rl.on('line', async (line) => {
       configId: msg.params?.configId,
       value: msg.params?.value,
     });
-    if (process.env.MOCK_FAIL_SET_CONFIG === '1' && promptCount >= 1) {
+    if (process.env.MOCK_REJECT_MODEL || (process.env.MOCK_FAIL_SET_CONFIG === '1' && promptCount >= 1)) {
       send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'hot switch rejected by mock' } });
       return;
     }
@@ -287,6 +301,78 @@ rl.on('line', async (line) => {
 });
 `;
 }
+
+for (const fork of ['yes', 'reject']) {
+  test('AGY edits fork only the longest confirmed prefix, fallback once: ' + fork, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'nexus-branch-'));
+    const log = join(dir, 'events');
+    const manager = new CliSessionManager();
+    const traces: string[] = [];
+    const script = await createMockScript(dir, 'mock.mjs', buildMockAgyReuseScript(log));
+    const chat = async (texts: string[], sessionId = 'private-id', system = 'secret-system') => {
+      const channel = new StreamChunkChannel();
+      await runAgyStreamTurn({
+        provider: 'agy-cli', model: 'gemini-3-flash', system, sessionId,
+        messages: texts.map((content, i) => ({ role: i % 2 ? 'assistant' : 'user', content })),
+      }, script, JSON.stringify({ MOCK_FORK: fork }), 8000, channel, {
+        sessionManager: manager, logSession: (line) => traces.push(line),
+      });
+      const chunks = await drainChannel(channel);
+      assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+      return collectText(chunks);
+    };
+    try {
+      const a = await chat(['private-A']);
+      const b = await chat(['private-A', a, 'B']);
+      const ab = ['private-A', a, 'B', b];
+      await chat([...ab, 'C']);
+      await chat([...ab, 'D']);
+      let events = await readEventLogs(log);
+      const snapshots = events.filter(e => e.event === 'snapshot');
+      assert.equal(snapshots.length, 2);
+      assert.equal(events.find(e => e.event === 'fork')?.sessionId, snapshots[1].value);
+      const prompts = events.filter(e => e.event === 'session/prompt');
+      assert.equal(prompts.length, 4);
+      if (fork === 'yes') assert.equal(prompts[3].prompt, 'D');
+      else assert.match(prompts[3].prompt!, /private-A/);
+      const d = JSON.parse(traces.at(-1)!);
+      assert.equal(d.mode, fork === 'yes' ? 'fork' : 'cold');
+      assert.equal(d.matchedMessages, fork === 'yes' ? 4 : 0);
+      assert.equal(d.usage.inputTokens, 150);
+      assert.doesNotMatch(traces.join(''), /private-A|secret-system|private-id|acp_|fork_[0-9]/);
+      await chat([...ab, 'E'], 'different');
+      await chat([...ab, 'F'], 'private-id', 'changed');
+      events = await readEventLogs(log);
+      assert.equal(events.filter(e => e.event === 'fork').length, 1);
+      await chat(['private-A', a, 'G']);
+      events = await readEventLogs(log);
+      assert.equal(events.filter(e => e.event === 'fork').at(-1)?.sessionId, snapshots[0].value);
+    } finally {
+      await manager.disposeAll();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('AGY never prompts the default model when selection is rejected', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-model-'));
+  const log = join(dir, 'events');
+  const manager = new CliSessionManager();
+  try {
+    const script = await createMockScript(dir, 'mock.mjs', buildMockAgyReuseScript(log));
+    const channel = new StreamChunkChannel();
+    await runAgyStreamTurn({
+      provider: 'agy-cli', model: 'gemini-3-pro', sessionId: 's',
+      messages: [{ role: 'user', content: 'do not send' }],
+    }, script, JSON.stringify({ MOCK_REJECT_MODEL: '1' }), 8000, channel, { sessionManager: manager });
+    const last = (await drainChannel(channel)).at(-1);
+    assert.ok(last?.type === 'finish' && last.reason.kind === 'error');
+    assert.ok(!(await readEventLogs(log)).some(e => e.event === 'session/prompt'));
+  } finally {
+    await manager.disposeAll();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('extractAgyUsage maps ACP real usage fields and stays compatible with legacy field names', () => {
   assert.deepEqual(

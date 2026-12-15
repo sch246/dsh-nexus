@@ -27,6 +27,11 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
   private activeBlock: ActiveTextualBlock | undefined;
   private emittedBlockCount = 0;
   private pendingUsage: TokenUsage | undefined;
+  private billedUsage?: TokenUsage;
+
+  get finalUsage(): TokenUsage | undefined {
+    return this.billedUsage;
+  }
   private emittedToolCallCount = 0;
   private readonly emittedTexts: string[] = [];
   private readonly emittedToolCalls: CapturedToolCall[] = [];
@@ -206,6 +211,7 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
   private flushUsage(): void {
     if (!this.pendingUsage) return;
     const usage = this.pendingUsage;
+    this.billedUsage = usage;
     this.pendingUsage = undefined;
     this.enqueue({ type: 'usage', usage, ...(this.occupancy ? { contextOccupancy: this.occupancy } : {}) });
   }

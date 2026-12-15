@@ -5,6 +5,7 @@ import type { CliSessionManager } from './session-manager.js';
 
 export interface DriverTurnContext {
   readonly sessionManager?: CliSessionManager;
+  readonly logSession?: (message: string) => void;
   readonly attachments?: AttachmentStoreLike;
   readonly onClaudeRateLimit?: (event: Record<string, unknown>) => void;
 }
