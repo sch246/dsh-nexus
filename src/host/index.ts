@@ -1,6 +1,6 @@
 import { access, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { AttachmentStoreLike, LlmRuntimeLike } from '../providers/dsh-llm-types.js';
 import { CliProviderRegistry } from '../providers/cli-llm-adapter.js';
 import { ConfigStore } from './config-store.js';
@@ -55,6 +55,10 @@ export async function startNexusHost(ctx: HostCordisContextLike): Promise<CliPro
   const registry = new CliProviderRegistry({
     llm: ctx.llm,
     configStore,
+    sessionManagerOptions: {
+      agyResumeStorePath: join(dirname(configStore.filePath), 'dsh-nexus-agy-sessions.json'),
+      log,
+    },
     getAttachments: () => ctx.get?.<AttachmentStoreLike>('attachments'),
     log,
   });

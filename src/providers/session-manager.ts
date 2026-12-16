@@ -1,5 +1,6 @@
 import type { CliKind } from '../shared/types.js';
 import { AgyPrefixIndex } from './agy-prefix.js';
+import { AgyResumeStore } from './agy-resume-store.js';
 import { createLlmFailureError, type GenerateOptions, type RequestMessage } from './dsh-llm-types.js';
 import {
   computeMessageFingerprints,
@@ -10,8 +11,8 @@ import {
   type AssistantMessageSummary,
 } from './prompt-serializer.js';
 
-export const DEFAULT_MAX_HOT_SESSIONS = 6;
-export const DEFAULT_SESSION_IDLE_TTL_MS = 10 * 60_000;
+export const DEFAULT_MAX_HOT_SESSIONS = 12;
+export const DEFAULT_SESSION_IDLE_TTL_MS = 30 * 60_000;
 export const DEFAULT_AWAITING_TOOL_IDLE_TTL_MS = 60 * 60_000;
 const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
 
@@ -275,6 +276,19 @@ export interface RunWithSessionParams<TSession extends ManagedCliSession> {
   readonly sessionSignature: string;
   readonly toolDirectiveMode?: 'handoff' | 'native' | 'none';
   readonly createSession: () => Promise<TSession>;
+  /** Called under the session lock when no live hot session exists, before recoverPrefix / createSession. */
+  readonly resumeSession?: (input: {
+    readonly sessionKey: string;
+    readonly sessionSignature: string;
+    readonly nonSystemMessages: readonly RequestMessage[];
+    readonly fingerprints: readonly string[];
+    readonly reason?: SessionRebuildReason;
+  }) => Promise<{
+    readonly session: TSession;
+    readonly deltaMessages: readonly RequestMessage[];
+    readonly nextCommittedPrefix: readonly string[];
+    readonly priorCommitState: SessionCommitState;
+  } | undefined>;
   /** Called under the session lock, before a cold start. */
   readonly recoverPrefix?: (input: {
     readonly fingerprints: readonly string[];
@@ -301,6 +315,8 @@ export interface CliSessionManagerOptions {
   readonly awaitingToolIdleTtlMs?: number;
   readonly sweepIntervalMs?: number;
   readonly now?: () => number;
+  readonly agyResumeStorePath?: string;
+  readonly log?: { warn(msg: string): void };
 }
 
 export interface CliSessionManagerStats {
@@ -329,6 +345,7 @@ interface FailedToolBatchRecord {
 
 export class CliSessionManager {
   readonly agyPrefixes = new AgyPrefixIndex();
+  readonly agyResumeStore: AgyResumeStore;
   private readonly maxSessions: number;
   private readonly idleTtlMs: number;
   private readonly awaitingToolIdleTtlMs: number;
@@ -354,6 +371,11 @@ export class CliSessionManager {
       options.awaitingToolIdleTtlMs ?? DEFAULT_AWAITING_TOOL_IDLE_TTL_MS,
     );
     this.now = options.now ?? (() => Date.now());
+    this.agyResumeStore = new AgyResumeStore({
+      filePath: options.agyResumeStorePath,
+      now: this.now,
+      log: options.log,
+    });
 
     const interval = Math.max(
       1_000,
@@ -450,6 +472,8 @@ export class CliSessionManager {
       let mode: 'cold' | 'continue' | 'tool-resume';
       let rebuildReason: SessionRebuildReason | undefined;
       let deltaMessages = plan.deltaMessages;
+      let nextCommittedPrefix = plan.nextCommittedPrefix;
+      let resumedFromStore = false;
 
       if (plan.kind === 'continue' || plan.kind === 'tool-resume') {
         if (!existingEntry) {
@@ -475,30 +499,54 @@ export class CliSessionManager {
         }
         await this.evictIfNeeded(key);
         rebuildReason = plan.kind === 'rebuild' ? plan.reason : undefined;
-        const restored = await params.recoverPrefix?.({
-          fingerprints, messages: nonSystemMessages, reason: rebuildReason,
-        });
-        if (restored) {
+
+        const canTryResume = plan.kind === 'cold' || (plan.kind === 'rebuild' && plan.reason === 'dead');
+        const resumed = canTryResume
+          ? await params.resumeSession?.({
+              sessionKey: key,
+              sessionSignature: params.sessionSignature,
+              nonSystemMessages,
+              fingerprints,
+              reason: rebuildReason,
+            })
+          : undefined;
+
+        let initialCommitState: SessionCommitState = {
+          sessionSignature: params.sessionSignature,
+          committedInputFingerprints: [],
+          awaitingToolCallIds: [],
+        };
+
+        if (resumed) {
+          resumedFromStore = true;
           this.hits += 1;
-          deltaMessages = nonSystemMessages.slice(restored.count);
-        } else if (plan.kind === 'rebuild') {
-          this.rebuilds += 1;
+          session = resumed.session;
+          deltaMessages = resumed.deltaMessages;
+          nextCommittedPrefix = resumed.nextCommittedPrefix;
+          initialCommitState = resumed.priorCommitState;
+          mode = 'continue';
         } else {
-          this.coldStarts += 1;
+          const restored = await params.recoverPrefix?.({
+            fingerprints, messages: nonSystemMessages, reason: rebuildReason,
+          });
+          if (restored) {
+            this.hits += 1;
+            deltaMessages = nonSystemMessages.slice(restored.count);
+          } else if (plan.kind === 'rebuild') {
+            this.rebuilds += 1;
+          } else {
+            this.coldStarts += 1;
+          }
+          session = restored?.session ?? await params.createSession();
+          mode = restored ? 'continue' : 'cold';
         }
-        session = restored?.session ?? await params.createSession();
         if (this.disposed) {
           await safeDispose(session);
           throw createDisposedError();
         }
-        mode = restored ? 'continue' : 'cold';
         this.entries.set(key, {
           session,
-          commitState: {
-            sessionSignature: params.sessionSignature,
-            committedInputFingerprints: [],
-            awaitingToolCallIds: [],
-          },
+          commitState: initialCommitState,
           lastUsedAt: this.now(),
           inFlight: true,
         });
@@ -535,20 +583,37 @@ export class CliSessionManager {
         && session.isAlive()
         && this.entries.get(key)?.session === session;
 
-      if (canKeep && outcome?.preserveCommit && plan.kind === 'continue') {
+      if (canKeep && outcome?.preserveCommit && (plan.kind === 'continue' || resumedFromStore)) {
         return;
       }
       if (canKeep && activeEntry && !outcome?.preserveCommit) {
-        activeEntry.commitState = {
+        const nextCommitState: SessionCommitState = {
           sessionSignature: session.sessionSignature,
-          committedInputFingerprints: plan.nextCommittedPrefix,
+          committedInputFingerprints: nextCommittedPrefix,
           ...(outcome?.assistantOutput ? { lastAssistantOutput: outcome.assistantOutput } : {}),
           awaitingToolCallIds: outcome?.awaitingToolCallIds ? [...outcome.awaitingToolCallIds] : [],
         };
+        activeEntry.commitState = nextCommitState;
         activeEntry.lastUsedAt = this.now();
+        if (session.kind === 'agy' && session.remoteSessionId) {
+          if (nextCommitState.awaitingToolCallIds.length === 0) {
+            await this.agyResumeStore.set(key, {
+              remoteSessionId: session.remoteSessionId,
+              sessionSignature: nextCommitState.sessionSignature,
+              committedInputFingerprints: nextCommitState.committedInputFingerprints,
+              ...(nextCommitState.lastAssistantOutput ? { lastAssistantOutput: nextCommitState.lastAssistantOutput } : {}),
+              updatedAt: this.now(),
+            });
+          } else {
+            await this.agyResumeStore.delete(key);
+          }
+        }
         await this.evictIfNeeded(key);
       } else {
         if (!this.disposed) {
+          if (session.kind === 'agy' && !outcome?.preserveCommit) {
+            await this.agyResumeStore.delete(key);
+          }
           if (outcome?.failedToolBatch && outcome.failedToolBatch.callIds.length > 0) {
             this.recordFailedToolBatch(key, outcome.failedToolBatch.callIds, outcome.failedToolBatch.reason);
           } else if (outcome?.awaitingToolCallIds && outcome.awaitingToolCallIds.length > 0) {
@@ -572,7 +637,10 @@ export class CliSessionManager {
   }
 
   async invalidateByKind(kind: CliKind): Promise<void> {
-    if (kind === 'agy') this.agyPrefixes.clear();
+    if (kind === 'agy') {
+      this.agyPrefixes.clear();
+      await this.agyResumeStore.clear();
+    }
     const victims: ManagedCliSession[] = [];
     for (const [key, entry] of this.entries.entries()) {
       if (entry.session.kind === kind) {
@@ -591,8 +659,11 @@ export class CliSessionManager {
   }
 
   async invalidateSession(providerId: string, sessionId: string): Promise<void> {
-    if (providerId === 'agy-cli') this.agyPrefixes.clear();
     const key = CliSessionManager.makeSessionKey(providerId, sessionId);
+    if (providerId === 'agy-cli') {
+      this.agyPrefixes.clear();
+      await this.agyResumeStore.delete(key);
+    }
     const entry = this.entries.get(key);
     if (!entry) return;
     if (entry.commitState.awaitingToolCallIds.length > 0) {
@@ -651,6 +722,7 @@ export class CliSessionManager {
     const all = [...this.entries.values()].map((entry) => entry.session);
     this.entries.clear();
     await Promise.all(all.map((session) => safeDispose(session)));
+    await this.agyResumeStore.flush();
   }
 
   getStats(): CliSessionManagerStats {

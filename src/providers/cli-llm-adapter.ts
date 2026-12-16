@@ -251,6 +251,7 @@ export class CliProviderRegistry {
   async initialize(): Promise<void> {
     if (this.disposed || this.initialized) return;
     this.config = await this.options.configStore.load();
+    await this.sessionManager.agyResumeStore.ensureLoaded();
     await this.refresh();
     this.initialized = true;
   }

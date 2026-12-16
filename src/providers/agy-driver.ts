@@ -34,7 +34,12 @@ import {
   extractSystemAndMessages,
   type StopSequenceFilter,
 } from './prompt-serializer.js';
-import { CliSessionManager, type ManagedCliSession, type SessionTurnOutcome } from './session-manager.js';
+import {
+  CliSessionManager,
+  planSessionContinuation,
+  type ManagedCliSession,
+  type SessionTurnOutcome,
+} from './session-manager.js';
 import type { StreamChunkChannel } from './stream-emitter.js';
 import { canCheckpoint } from './agy-prefix.js';
 import {
@@ -966,6 +971,7 @@ export class AgyPersistentSession implements ManagedCliSession {
 
 async function createAgyPersistentSession(params: {
   readonly forkFrom?: string;
+  readonly resumeFrom?: string;
   readonly providerId: string;
   readonly sessionId: string;
   readonly sessionSignature: string;
@@ -1109,26 +1115,41 @@ async function createAgyPersistentSession(params: {
         ]
       : [];
 
-    const fork = asRecord(asRecord(handshake.agentCapabilities).sessionCapabilities).fork;
+    const agentCaps = asRecord(handshake.agentCapabilities);
+    const sessionCaps = asRecord(agentCaps.sessionCapabilities);
+    const fork = sessionCaps.fork;
     const forkEnabled = !!fork && typeof fork === 'object' && !Array.isArray(fork);
+    const resumeCap = sessionCaps.resume;
+    const resumeEnabled = !!resumeCap && typeof resumeCap === 'object' && !Array.isArray(resumeCap);
+    const loadCap = sessionCaps.load;
+    const loadEnabled =
+      agentCaps.loadSession === true
+      || (!!loadCap && typeof loadCap === 'object' && !Array.isArray(loadCap));
     if (params.forkFrom && !forkEnabled) throw new Error('ACP fork unavailable');
+    if (params.resumeFrom && !resumeEnabled && !loadEnabled) throw new Error('ACP resume/load unavailable');
+
+    const openMethod = params.forkFrom
+      ? 'session/fork'
+      : params.resumeFrom
+        ? (resumeEnabled ? 'session/resume' : 'session/load')
+        : 'session/new';
+    const openParams = params.forkFrom
+      ? { cwd: tempDir, mcpServers, sessionId: params.forkFrom }
+      : params.resumeFrom
+        ? { cwd: tempDir, mcpServers, sessionId: params.resumeFrom }
+        : { cwd: tempDir, mcpServers, model: params.model };
 
     const sessionRes = await Promise.race([
-      rpc.request(
-        params.forkFrom ? 'session/fork' : 'session/new',
-        {
-          cwd: tempDir,
-          mcpServers,
-          ...(params.forkFrom ? { sessionId: params.forkFrom } : { model: params.model }),
-        },
-        initTimeoutMs,
-      ),
+      rpc.request(openMethod, openParams, initTimeoutMs),
       earlyExit,
       abortPromise,
     ]);
 
-    const acpSessionId = typeof sessionRes.sessionId === 'string' ? sessionRes.sessionId : undefined;
-    if (!acpSessionId?.trim() || acpSessionId === params.forkFrom) {
+    const returnedSessionId = typeof sessionRes.sessionId === 'string' ? sessionRes.sessionId.trim() : '';
+    const acpSessionId = params.resumeFrom
+      ? (returnedSessionId || params.resumeFrom)
+      : returnedSessionId;
+    if (!acpSessionId || (params.forkFrom && acpSessionId === params.forkFrom)) {
       throw new Error('agy acp 未返回独立的 sessionId。');
     }
 
@@ -1654,13 +1675,17 @@ export async function runAgyStreamTurn(
   const scope = computeStableHash([options.provider, options.sessionId, sessionSignature,
     options.model, options.reasoningEffort, process.env.DSH_HOME, process.env.HOME]);
   const index = sessionManager.agyPrefixes;
-  const open = (forkFrom?: string) => createAgyPersistentSession({
-    forkFrom, providerId: options.provider, sessionId: options.sessionId!.trim(),
+  const open = (opts?: { forkFrom?: string; resumeFrom?: string }) => createAgyPersistentSession({
+    ...(opts?.forkFrom ? { forkFrom: opts.forkFrom } : {}),
+    ...(opts?.resumeFrom ? { resumeFrom: opts.resumeFrom } : {}),
+    providerId: options.provider, sessionId: options.sessionId!.trim(),
     sessionSignature, command, envOverride: envCheck.env, model: options.model,
     reasoningEffort: options.reasoningEffort, tools: options.tools, timeoutMs, signal: options.signal,
   });
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let needsRebuildRetry = false;
+    let resumed = false;
+    let resumeFailed = false;
     let forked = false;
     let forkFailed = false;
 
@@ -1671,12 +1696,53 @@ export async function runAgyStreamTurn(
         sessionSignature,
         toolDirectiveMode: 'native',
         createSession: () => open(),
+        resumeSession: async ({ sessionKey, nonSystemMessages, fingerprints }) => {
+          if (attempt || options.signal?.aborted) return;
+          const saved = await sessionManager.agyResumeStore.get(sessionKey);
+          if (!saved) return;
+          const resumePlan = planSessionContinuation({
+            existing: {
+              sessionSignature: saved.sessionSignature,
+              committedInputFingerprints: saved.committedInputFingerprints,
+              ...(saved.lastAssistantOutput ? { lastAssistantOutput: saved.lastAssistantOutput } : {}),
+              awaitingToolCallIds: [],
+              alive: true,
+            },
+            nextSignature: sessionSignature,
+            nonSystemMessages,
+            fingerprints,
+          });
+          if (resumePlan.kind !== 'continue') return;
+          try {
+            const session = await open({ resumeFrom: saved.remoteSessionId });
+            resumed = true;
+            return {
+              session,
+              deltaMessages: resumePlan.deltaMessages,
+              nextCommittedPrefix: resumePlan.nextCommittedPrefix,
+              priorCommitState: {
+                sessionSignature: saved.sessionSignature,
+                committedInputFingerprints: saved.committedInputFingerprints,
+                ...(saved.lastAssistantOutput ? { lastAssistantOutput: saved.lastAssistantOutput } : {}),
+                awaitingToolCallIds: [],
+              },
+            };
+          } catch (err) {
+            if (options.signal?.aborted) throw err;
+            if (err instanceof Error && err.message === 'Antigravity rejected the requested model') {
+              throw err;
+            }
+            await sessionManager.agyResumeStore.delete(sessionKey);
+            resumeFailed = true;
+            return;
+          }
+        },
         recoverPrefix: async ({ fingerprints, messages, reason }) => {
           if (attempt || options.signal?.aborted || reason === 'tool_mismatch') return;
           const hit = index.match(scope, fingerprints);
           if (!hit || !canCheckpoint(messages.slice(0, hit.count))) return;
           try {
-            const session = await open(hit.nativeId);
+            const session = await open({ forkFrom: hit.nativeId });
             forked = true;
             return { session, count: hit.count };
           } catch (err) {
@@ -1714,8 +1780,14 @@ export async function runAgyStreamTurn(
             return await runTurnOnPersistentSession(ctx, options, timeoutMs, emitter, turnContext);
           } finally {
             trace({
-              mode: forked ? 'fork' : ctx.mode, matchedMessages: count, saved,
-              reason: forkFailed ? 'fork_failed' : attempt ? 'model_switch' : ctx.rebuildReason,
+              mode: resumed ? 'resume' : forked ? 'fork' : ctx.mode, matchedMessages: count, saved,
+              reason: forkFailed
+                ? 'fork_failed'
+                : resumeFailed
+                  ? 'resume_failed'
+                  : attempt
+                    ? 'model_switch'
+                    : ctx.rebuildReason,
               remote: computeStableHash(ctx.session.remoteSessionId).slice(0, 16),
             });
           }
