@@ -128,26 +128,38 @@ export class AgyPrefixIndex {
     fingerprints: readonly string[],
     opts?: { readonly originSessionKey?: string },
   ): void {
+    if (fingerprints.length === 0) return;
+    this.saveDigest(scope, nativeId, computeStableHash(fingerprints), fingerprints.length, opts);
+  }
+
+  saveDigest(
+    scope: string,
+    nativeId: string,
+    digest: string,
+    count: number,
+    opts?: { readonly originSessionKey?: string },
+  ): void {
+    const cleanScope = scope.trim();
     const cleanId = nativeId.trim();
-    if (!cleanId || fingerprints.length === 0) return;
+    const cleanDigest = digest.trim();
+    if (!cleanScope || !cleanId || !cleanDigest || !Number.isSafeInteger(count) || count <= 0) return;
 
     const removed = this.pruneInternal();
     const now = this.now();
-    const digest = computeStableHash(fingerprints);
-    const key = makeEntryKey(scope, digest);
+    const key = makeEntryKey(cleanScope, cleanDigest);
     const existing = this.entries.get(key);
     if (existing) {
       existing.lastUsedAt = now;
       if (existing.nativeId !== cleanId) {
         removed.push(existing.nativeId);
         this.entries.set(key, {
-          scope,
-          count: fingerprints.length,
-          digest,
+          scope: cleanScope,
+          count,
+          digest: cleanDigest,
           nativeId: cleanId,
           createdAt: now,
           lastUsedAt: now,
-          ...(opts?.originSessionKey ? { originSessionKey: opts.originSessionKey } : {}),
+          ...(opts?.originSessionKey?.trim() ? { originSessionKey: opts.originSessionKey.trim() } : {}),
         });
       }
       this.emitReclaim(removed);
@@ -157,16 +169,16 @@ export class AgyPrefixIndex {
 
     const originSessionKey = opts?.originSessionKey?.trim() || undefined;
     this.entries.set(key, {
-      scope,
-      count: fingerprints.length,
-      digest,
+      scope: cleanScope,
+      count,
+      digest: cleanDigest,
       nativeId: cleanId,
       createdAt: now,
       lastUsedAt: now,
       ...(originSessionKey ? { originSessionKey } : {}),
     });
 
-    const bucketKey = originSessionKey ?? scope;
+    const bucketKey = originSessionKey ?? cleanScope;
     this.enforceBucketCap(bucketKey, key, removed);
     this.enforceGlobalCap(key, removed);
     this.emitReclaim(removed);

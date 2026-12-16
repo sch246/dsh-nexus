@@ -89,6 +89,7 @@ export function resolveAgyCommand(binPath?: string): string {
 }
 
 const SAFE_AGY_CONVERSATION_ID_RE = /^[a-zA-Z0-9._-]{4,128}$/;
+const UUID_CONVERSATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function reclaimAgyNativeConversations(
   nativeIds: readonly string[],
@@ -204,6 +205,7 @@ async function probeLiveAgyModels(
   let onError: ((err: Error) => void) | undefined;
   let onExit: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
   let observedContextWindow: number | undefined;
+  let probedSessionId: string | undefined;
 
   try {
     const earlyExit = new Promise<never>((_resolve, reject) => {
@@ -259,7 +261,8 @@ async function probeLiveAgyModels(
     ]);
 
     const parsed = parseAgyAcpModelCatalog(sessionRes);
-    const sessionId = typeof sessionRes.sessionId === 'string' ? sessionRes.sessionId : undefined;
+    const sessionId = typeof sessionRes.sessionId === 'string' ? sessionRes.sessionId.trim() || undefined : undefined;
+    probedSessionId = sessionId;
     const availableModels = Array.isArray(asRecord(sessionRes.models).availableModels)
       ? (asRecord(sessionRes.models).availableModels as unknown[])
       : [];
@@ -322,6 +325,12 @@ async function probeLiveAgyModels(
     if (onExit) child.removeListener('exit', onExit);
     rpc?.close();
     await terminateChildProcess(child);
+    if (probedSessionId && UUID_CONVERSATION_ID_RE.test(probedSessionId)) {
+      await execCliFile(command, ['conversations', 'clean', '--yes', probedSessionId], {
+        env,
+        timeout: 8_000,
+      }).catch(() => {});
+    }
   }
 }
 

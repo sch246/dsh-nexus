@@ -405,6 +405,29 @@ export class CliSessionManager {
     this.reclaimAgyNativeSessions = handler;
   }
 
+  private async preserveDisplacedAgyTip(key: string, currentRemoteSessionId?: string): Promise<void> {
+    const previous = await this.agyResumeStore.get(key);
+    if (
+      !previous
+      || !previous.prefixScope
+      || !previous.prefixDigest
+      || previous.prefixCount === undefined
+    ) {
+      return;
+    }
+    if (currentRemoteSessionId && previous.remoteSessionId === currentRemoteSessionId) {
+      return;
+    }
+    await this.agyPrefixes.ensureLoaded();
+    this.agyPrefixes.saveDigest(
+      previous.prefixScope,
+      previous.remoteSessionId,
+      previous.prefixDigest,
+      previous.prefixCount,
+      { originSessionKey: key },
+    );
+  }
+
   private handleAgyReclaim(candidateIds: readonly string[]): void {
     if (!this.reclaimAgyNativeSessions || candidateIds.length === 0) return;
     const protectedIds = new Set<string>(this.agyResumeStore.allRemoteSessionIds());
@@ -639,6 +662,7 @@ export class CliSessionManager {
         activeEntry.commitState = nextCommitState;
         activeEntry.lastUsedAt = this.now();
         if (session.kind === 'agy' && session.remoteSessionId) {
+          await this.preserveDisplacedAgyTip(key, session.remoteSessionId);
           if (nextCommitState.awaitingToolCallIds.length === 0) {
             let prefixTip: { prefixScope: string; prefixDigest: string; prefixCount: number } | undefined;
             if (
@@ -676,6 +700,7 @@ export class CliSessionManager {
       } else {
         if (!this.disposed) {
           if (session.kind === 'agy' && !outcome?.preserveCommit) {
+            await this.preserveDisplacedAgyTip(key, session.remoteSessionId);
             await this.agyResumeStore.delete(key);
           }
           if (outcome?.failedToolBatch && outcome.failedToolBatch.callIds.length > 0) {

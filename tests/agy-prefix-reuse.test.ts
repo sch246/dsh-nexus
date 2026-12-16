@@ -559,3 +559,120 @@ test('history-rewriting tool (e.g. compaction/fold) safely forks from pre-rewrit
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('switching branches preserves displaced branch tip in agyPrefixes for zero-loss return even across restarts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-branch-swap-'));
+  const logFile = join(dir, 'events.jsonl');
+  const resumePath = join(dir, 'agy-sessions.json');
+  const prefixPath = join(dir, 'agy-prefixes.json');
+  const script = await createMockAgyPrefixScript(dir, logFile);
+
+  const manager1 = new CliSessionManager({ agyResumeStorePath: resumePath, agyPrefixStorePath: prefixPath });
+  let r1 = '';
+  let r2A = '';
+  try {
+    // Turn 1
+    const ch1 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-swap',
+        system: 'swap-sys',
+        messages: [{ role: 'user', content: 'root question' }],
+      },
+      script,
+      '',
+      10_000,
+      ch1,
+      { sessionManager: manager1 },
+    );
+    r1 = collectText(await drainChannel(ch1));
+
+    // Branch A: Turn 2 ends cleanly (tip is in agyResumeStore only, never snapshotted by a Turn 3)
+    const ch2A = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-swap',
+        system: 'swap-sys',
+        messages: [
+          { role: 'user', content: 'root question' },
+          { role: 'assistant', content: r1 },
+          { role: 'user', content: 'branch A turn 2' },
+        ],
+      },
+      script,
+      '',
+      10_000,
+      ch2A,
+      { sessionManager: manager1 },
+    );
+    r2A = collectText(await drainChannel(ch2A));
+
+    // Switch to Branch B (replaces Turn 2 -> forks Turn 1 snapshot -> displaces Branch A tip!)
+    const ch2B = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-swap',
+        system: 'swap-sys',
+        messages: [
+          { role: 'user', content: 'root question' },
+          { role: 'assistant', content: r1 },
+          { role: 'user', content: 'branch B turn 2' },
+        ],
+      },
+      script,
+      '',
+      10_000,
+      ch2B,
+      { sessionManager: manager1 },
+    );
+    await drainChannel(ch2B);
+  } finally {
+    await manager1.disposeAll();
+  }
+
+  // After restart, switch BACK to Branch A and continue with Turn 3 -> must fork Branch A's full 4-message tip!
+  const manager2 = new CliSessionManager({ agyResumeStorePath: resumePath, agyPrefixStorePath: prefixPath });
+  try {
+    const traces: Record<string, unknown>[] = [];
+    const ch3A = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-swap',
+        system: 'swap-sys',
+        messages: [
+          { role: 'user', content: 'root question' },
+          { role: 'assistant', content: r1 },
+          { role: 'user', content: 'branch A turn 2' },
+          { role: 'assistant', content: r2A },
+          { role: 'user', content: 'branch A turn 3' },
+        ],
+      },
+      script,
+      '',
+      10_000,
+      ch3A,
+      {
+        sessionManager: manager2,
+        logSession: (line) => traces.push(JSON.parse(line)),
+      },
+    );
+    const r3A = collectText(await drainChannel(ch3A));
+    assert.match(r3A, /branch A turn 3/);
+    assert.equal(traces.at(-1)?.mode, 'fork');
+    assert.equal(traces.at(-1)?.matchedMessages, 4);
+
+    const events = await readEvents(logFile);
+    assert.equal(events.filter((e) => e.event === 'session/prompt').at(-1)?.prompt, 'branch A turn 3');
+  } finally {
+    await manager2.disposeAll();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
