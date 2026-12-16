@@ -1,9 +1,11 @@
 import type { CliKind } from '../shared/types.js';
-import { AgyPrefixIndex } from './agy-prefix.js';
+import { AgyPrefixIndex, canCheckpoint } from './agy-prefix.js';
 import { AgyResumeStore } from './agy-resume-store.js';
 import { createLlmFailureError, type GenerateOptions, type RequestMessage } from './dsh-llm-types.js';
 import {
   computeMessageFingerprints,
+  computePrefixFingerprints,
+  computeStableHash,
   extractAssistantSummaryFromMessage,
   extractSystemAndMessages,
   getToolMessageCallId,
@@ -274,6 +276,8 @@ export interface RunWithSessionParams<TSession extends ManagedCliSession> {
   readonly kind: CliKind;
   readonly options: GenerateOptions;
   readonly sessionSignature: string;
+  /** Optional model-visible prefix scope persisted on clean AGY tips for zero-cost read-only fork. */
+  readonly prefixScope?: string;
   readonly toolDirectiveMode?: 'handoff' | 'native' | 'none';
   readonly createSession: () => Promise<TSession>;
   /** Called under the session lock when no live hot session exists, before recoverPrefix / createSession. */
@@ -316,6 +320,8 @@ export interface CliSessionManagerOptions {
   readonly sweepIntervalMs?: number;
   readonly now?: () => number;
   readonly agyResumeStorePath?: string;
+  readonly agyPrefixStorePath?: string;
+  readonly onReclaimAgyNativeSessions?: (nativeIds: readonly string[]) => void;
   readonly log?: { warn(msg: string): void };
 }
 
@@ -344,8 +350,9 @@ interface FailedToolBatchRecord {
 }
 
 export class CliSessionManager {
-  readonly agyPrefixes = new AgyPrefixIndex();
+  readonly agyPrefixes: AgyPrefixIndex;
   readonly agyResumeStore: AgyResumeStore;
+  private reclaimAgyNativeSessions: ((nativeIds: readonly string[]) => void) | undefined;
   private readonly maxSessions: number;
   private readonly idleTtlMs: number;
   private readonly awaitingToolIdleTtlMs: number;
@@ -371,10 +378,17 @@ export class CliSessionManager {
       options.awaitingToolIdleTtlMs ?? DEFAULT_AWAITING_TOOL_IDLE_TTL_MS,
     );
     this.now = options.now ?? (() => Date.now());
+    this.reclaimAgyNativeSessions = options.onReclaimAgyNativeSessions;
     this.agyResumeStore = new AgyResumeStore({
       filePath: options.agyResumeStorePath,
       now: this.now,
       log: options.log,
+    });
+    this.agyPrefixes = new AgyPrefixIndex({
+      filePath: options.agyPrefixStorePath,
+      now: this.now,
+      log: options.log,
+      onReclaim: (ids) => this.handleAgyReclaim(ids),
     });
 
     const interval = Math.max(
@@ -385,6 +399,30 @@ export class CliSessionManager {
       void this.sweepIdleSessions();
     }, interval);
     this.sweepTimer.unref?.();
+  }
+
+  setAgyReclaimHandler(handler: ((nativeIds: readonly string[]) => void) | undefined): void {
+    this.reclaimAgyNativeSessions = handler;
+  }
+
+  private handleAgyReclaim(candidateIds: readonly string[]): void {
+    if (!this.reclaimAgyNativeSessions || candidateIds.length === 0) return;
+    const protectedIds = new Set<string>(this.agyResumeStore.allRemoteSessionIds());
+    for (const id of this.agyPrefixes.allNativeIds()) {
+      protectedIds.add(id);
+    }
+    for (const entry of this.entries.values()) {
+      if (entry.session.kind === 'agy' && entry.session.remoteSessionId) {
+        protectedIds.add(entry.session.remoteSessionId);
+      }
+    }
+    const orphans = candidateIds.filter((id) => id && !protectedIds.has(id));
+    if (orphans.length === 0) return;
+    try {
+      this.reclaimAgyNativeSessions(orphans);
+    } catch {
+      // Best-effort cleanup must never disrupt normal turns.
+    }
   }
 
   static makeSessionKey(providerId: string, sessionId: string): string {
@@ -489,8 +527,13 @@ export class CliSessionManager {
           this.toolResumes += 1;
         }
       } else {
-        const pending = existingEntry?.commitState.awaitingToolCallIds.length;
-        if (pending && params.recoverPrefix) {
+        const pending = existingEntry?.commitState.awaitingToolCallIds ?? [];
+        const canRebuildAfterHistoryRewriteTool =
+          pending.length > 0
+          && plan.kind === 'rebuild'
+          && plan.reason === 'history_rewritten'
+          && tailContainsAllToolResults(nonSystemMessages, pending);
+        if (pending.length > 0 && params.recoverPrefix && !canRebuildAfterHistoryRewriteTool) {
           throw createLlmFailureError('TRANSPORT', 'Cannot branch while a tool batch awaits its original results');
         }
         if (existingEntry) {
@@ -597,11 +640,32 @@ export class CliSessionManager {
         activeEntry.lastUsedAt = this.now();
         if (session.kind === 'agy' && session.remoteSessionId) {
           if (nextCommitState.awaitingToolCallIds.length === 0) {
+            let prefixTip: { prefixScope: string; prefixDigest: string; prefixCount: number } | undefined;
+            if (
+              params.prefixScope
+              && nextCommitState.lastAssistantOutput
+              && nextCommitState.lastAssistantOutput.toolCallIds.length === 0
+              && nextCommitState.lastAssistantOutput.text.length > 0
+            ) {
+              const completedMessages: RequestMessage[] = [
+                ...nonSystemMessages,
+                { role: 'assistant', content: nextCommitState.lastAssistantOutput.text },
+              ];
+              if (canCheckpoint(completedMessages)) {
+                const tipFingerprints = computePrefixFingerprints(completedMessages);
+                prefixTip = {
+                  prefixScope: params.prefixScope,
+                  prefixDigest: computeStableHash(tipFingerprints),
+                  prefixCount: tipFingerprints.length,
+                };
+              }
+            }
             await this.agyResumeStore.set(key, {
               remoteSessionId: session.remoteSessionId,
               sessionSignature: nextCommitState.sessionSignature,
               committedInputFingerprints: nextCommitState.committedInputFingerprints,
               ...(nextCommitState.lastAssistantOutput ? { lastAssistantOutput: nextCommitState.lastAssistantOutput } : {}),
+              ...(prefixTip ?? {}),
               updatedAt: this.now(),
             });
           } else {
@@ -638,8 +702,8 @@ export class CliSessionManager {
 
   async invalidateByKind(kind: CliKind): Promise<void> {
     if (kind === 'agy') {
-      this.agyPrefixes.clear();
       await this.agyResumeStore.clear();
+      this.agyPrefixes.clear({ reclaim: true });
     }
     const victims: ManagedCliSession[] = [];
     for (const [key, entry] of this.entries.entries()) {
@@ -661,8 +725,8 @@ export class CliSessionManager {
   async invalidateSession(providerId: string, sessionId: string): Promise<void> {
     const key = CliSessionManager.makeSessionKey(providerId, sessionId);
     if (providerId === 'agy-cli') {
-      this.agyPrefixes.clear();
       await this.agyResumeStore.delete(key);
+      this.agyPrefixes.deleteByOriginSession(key);
     }
     const entry = this.entries.get(key);
     if (!entry) return;
@@ -718,11 +782,10 @@ export class CliSessionManager {
       this.sweepTimer = undefined;
     }
     this.failedToolBatches.clear();
-    this.agyPrefixes.clear();
     const all = [...this.entries.values()].map((entry) => entry.session);
     this.entries.clear();
     await Promise.all(all.map((session) => safeDispose(session)));
-    await this.agyResumeStore.flush();
+    await Promise.all([this.agyResumeStore.flush(), this.agyPrefixes.flush()]);
   }
 
   getStats(): CliSessionManagerStats {
@@ -833,6 +896,33 @@ async function safeDispose(session: ManagedCliSession): Promise<void> {
   } catch {
     // ignore disposal errors during teardown
   }
+}
+
+function tailContainsAllToolResults(
+  nonSystemMessages: readonly RequestMessage[],
+  expectedCallIds: readonly string[],
+): boolean {
+  if (expectedCallIds.length === 0 || nonSystemMessages.length === 0) return false;
+  let lastAssistantIdx = -1;
+  for (let i = nonSystemMessages.length - 1; i >= 0; i -= 1) {
+    if (nonSystemMessages[i].role === 'assistant') {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  if (lastAssistantIdx < 0) return false;
+  const assistantToolIds = new Set(extractAssistantSummaryFromMessage(nonSystemMessages[lastAssistantIdx]).toolCallIds);
+  for (const id of expectedCallIds) {
+    if (!assistantToolIds.has(id)) return false;
+  }
+  const seenToolIds = new Set<string>();
+  for (let i = lastAssistantIdx + 1; i < nonSystemMessages.length; i += 1) {
+    const msg = nonSystemMessages[i];
+    if (msg.role !== 'tool') continue;
+    const callId = getToolMessageCallId(msg);
+    if (callId) seenToolIds.add(callId);
+  }
+  return expectedCallIds.every((id) => seenToolIds.has(id));
 }
 
 function matchesPendingFailedToolBatch(

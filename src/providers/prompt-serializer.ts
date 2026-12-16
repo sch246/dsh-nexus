@@ -205,6 +205,12 @@ export function computeStableHash(value: unknown): string {
   return createHash('sha256').update(stableStringify(value)).digest('hex');
 }
 
+const CONTENT_ADDRESSED_ATTACHMENT_ID_RE = /^sha256:[0-9a-f]{64}$/i;
+
+export function isContentAddressedAttachmentId(value: unknown): value is string {
+  return typeof value === 'string' && CONTENT_ADDRESSED_ATTACHMENT_ID_RE.test(value.trim());
+}
+
 export function computeMessageFingerprints(messages: readonly RequestMessage[]): readonly string[] {
   return messages.map((msg) =>
     computeStableHash({
@@ -213,6 +219,22 @@ export function computeMessageFingerprints(messages: readonly RequestMessage[]):
       toolCallId: getToolMessageCallId(msg) || null,
       isError: Boolean(msg.isError || msg.source?.isError),
       content: normalizeMessageContentForFingerprint(msg.content),
+    }),
+  );
+}
+
+/**
+ * Model-visible message fingerprints used for read-only prefix matching (ACP fork).
+ * Intentionally excludes host-only message IDs (`msg.id`), normalizes string vs single-text-block
+ * representations, normalizes tool-call argument JSON key order, and includes file `attachmentId`.
+ */
+export function computePrefixFingerprints(messages: readonly RequestMessage[]): readonly string[] {
+  return messages.map((msg) =>
+    computeStableHash({
+      role: msg.role,
+      toolCallId: getToolMessageCallId(msg) || null,
+      isError: Boolean(msg.isError || msg.source?.isError),
+      content: normalizeMessageContentForPrefixFingerprint(msg.content),
     }),
   );
 }
@@ -227,6 +249,71 @@ export function computeToolsFingerprint(tools: readonly ToolSchema[] | undefined
       parameters: tool.parameters,
     })),
   );
+}
+
+function normalizeMessageContentForPrefixFingerprint(content: RequestMessage['content']): unknown {
+  if (typeof content === 'string') {
+    return content.length > 0 ? [{ type: 'text', text: content }] : [];
+  }
+  if (!Array.isArray(content)) {
+    return [];
+  }
+  const blocks: unknown[] = [];
+  for (const rawBlock of content) {
+    if (!rawBlock || typeof rawBlock !== 'object') continue;
+    const block = rawBlock as KnownContentBlock;
+    if (block.type === 'reasoning') continue;
+    if (block.type === 'text') {
+      if (typeof block.text === 'string' && block.text.length > 0) {
+        blocks.push({ type: 'text', text: block.text });
+      }
+      continue;
+    }
+    if (block.type === 'image') {
+      blocks.push({
+        type: 'image',
+        offloaded: Boolean(block.offloaded),
+        attachment: block.attachment
+          ? {
+              id: block.attachment.id ?? null,
+              attachmentId: block.attachment.attachmentId ?? null,
+              path: block.attachment.path ?? block.attachment.filePath ?? null,
+              filename: block.attachment.filename ?? block.attachment.name ?? null,
+              mediaType: block.attachment.mediaType ?? block.attachment.mimeType ?? null,
+              bytes: block.attachment.bytes ?? null,
+            }
+          : null,
+      });
+      continue;
+    }
+    if (block.type === 'file') {
+      blocks.push({
+        type: 'file',
+        attachment: block.attachment
+          ? {
+              id: block.attachment.id ?? null,
+              attachmentId: block.attachment.attachmentId ?? null,
+              path: block.attachment.path ?? block.attachment.filePath ?? null,
+              filename: block.attachment.filename ?? block.attachment.name ?? null,
+              mediaType: block.attachment.mediaType ?? null,
+              bytes: block.attachment.bytes ?? block.attachment.size ?? null,
+            }
+          : null,
+      });
+      continue;
+    }
+    if (block.type === 'tool-call') {
+      blocks.push({
+        type: 'tool-call',
+        id: block.id,
+        name: block.name,
+        arguments: normalizeToolCallArguments(block.arguments),
+      });
+      continue;
+    }
+    blocks.push(rawBlock);
+  }
+  return blocks;
 }
 
 function normalizeMessageContentForFingerprint(content: RequestMessage['content']): unknown {

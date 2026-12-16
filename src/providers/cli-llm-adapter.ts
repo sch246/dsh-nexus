@@ -17,7 +17,7 @@ import {
   type SmokeTestResponse,
 } from '../shared/types.js';
 import type { ConfigStore } from '../host/config-store.js';
-import { probeAgyCli, runAgyStreamTurn } from './agy-driver.js';
+import { probeAgyCli, reclaimAgyNativeConversations, runAgyStreamTurn } from './agy-driver.js';
 import { probeClaudeCli, runClaudeStreamTurn } from './claude-driver.js';
 import { probeCodexCli, runCodexStreamTurn } from './codex-driver.js';
 import type { CliProbeResult, DriverTurnContext } from './driver-types.js';
@@ -217,6 +217,9 @@ export class CliProviderRegistry {
   private readonly adapter: CliLlmAdapter;
   private readonly sessionManager: CliSessionManager;
   private readonly ownsSessionManager: boolean;
+  private readonly pendingReclaimIds = new Set<string>();
+  private reclaimTimer: NodeJS.Timeout | undefined;
+  private reclaimChain: Promise<void> = Promise.resolve();
 
   private config: NexusProvidersConfig = DEFAULT_PROVIDERS_CONFIG;
   private readonly probes = new Map<CliKind, CachedProbe>();
@@ -241,6 +244,9 @@ export class CliProviderRegistry {
     } else {
       this.sessionManager = new CliSessionManager(options.sessionManagerOptions);
       this.ownsSessionManager = true;
+      if (!options.sessionManagerOptions?.onReclaimAgyNativeSessions && !options.drivers?.runAgyTurn) {
+        this.sessionManager.setAgyReclaimHandler((ids) => this.enqueueAgyReclaim(ids));
+      }
     }
   }
 
@@ -251,9 +257,33 @@ export class CliProviderRegistry {
   async initialize(): Promise<void> {
     if (this.disposed || this.initialized) return;
     this.config = await this.options.configStore.load();
-    await this.sessionManager.agyResumeStore.ensureLoaded();
+    await Promise.all([
+      this.sessionManager.agyResumeStore.ensureLoaded(),
+      this.sessionManager.agyPrefixes.ensureLoaded(),
+    ]);
     await this.refresh();
     this.initialized = true;
+  }
+
+  private enqueueAgyReclaim(ids: readonly string[]): void {
+    if (this.disposed || ids.length === 0) return;
+    for (const id of ids) {
+      if (id.trim()) this.pendingReclaimIds.add(id.trim());
+    }
+    if (this.reclaimTimer || this.pendingReclaimIds.size === 0) return;
+    this.reclaimTimer = setTimeout(() => {
+      this.reclaimTimer = undefined;
+      if (this.disposed || this.pendingReclaimIds.size === 0) return;
+      const batch = [...this.pendingReclaimIds];
+      this.pendingReclaimIds.clear();
+      const agyCfg = this.config.providers.agy;
+      this.reclaimChain = this.reclaimChain
+        .catch(() => undefined)
+        .then(() =>
+          reclaimAgyNativeConversations(batch, agyCfg.binPath || undefined, agyCfg.envJson || '', this.log),
+        );
+    }, 500);
+    this.reclaimTimer.unref?.();
   }
 
   getConfigSnapshot(): NexusProvidersConfig {
@@ -607,6 +637,11 @@ export class CliProviderRegistry {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.reclaimTimer) {
+      clearTimeout(this.reclaimTimer);
+      this.reclaimTimer = undefined;
+    }
+    this.pendingReclaimIds.clear();
     if (this.ownsSessionManager) {
       void this.sessionManager.disposeAll().catch((err) => {
         this.log.warn(`清理 CLI 热会话失败: ${String(err)}`);

@@ -340,13 +340,25 @@ for (const fork of ['yes', 'reject']) {
       assert.equal(d.matchedMessages, fork === 'yes' ? 4 : 0);
       assert.equal(d.usage.inputTokens, 150);
       assert.doesNotMatch(traces.join(''), /private-A|secret-system|private-id|acp_|fork_[0-9]/);
+      // Cross-session read-only fork reuses verified prefix under identical system/tools;
+      // changed system instructions must never fork.
       await chat([...ab, 'E'], 'different');
       await chat([...ab, 'F'], 'private-id', 'changed');
       events = await readEventLogs(log);
-      assert.equal(events.filter(e => e.event === 'fork').length, 1);
+      if (fork === 'yes') {
+        assert.equal(events.filter(e => e.event === 'fork').length, 2);
+        assert.equal(events.filter(e => e.event === 'fork').at(-1)?.sessionId, snapshots[1].value);
+        assert.equal(events.filter(e => e.event === 'session/prompt')[4].prompt, 'E');
+        assert.match(events.filter(e => e.event === 'session/prompt')[5].prompt!, /changed/);
+      } else {
+        assert.equal(events.filter(e => e.event === 'fork').length, 2);
+        assert.match(events.filter(e => e.event === 'session/prompt')[5].prompt!, /changed/);
+      }
       await chat(['private-A', a, 'G']);
       events = await readEventLogs(log);
-      assert.equal(events.filter(e => e.event === 'fork').at(-1)?.sessionId, snapshots[0].value);
+      if (fork === 'yes') {
+        assert.equal(events.filter(e => e.event === 'fork').at(-1)?.sessionId, snapshots[0].value);
+      }
     } finally {
       await manager.disposeAll();
       await rm(dir, { recursive: true, force: true });

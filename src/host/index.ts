@@ -57,6 +57,7 @@ export async function startNexusHost(ctx: HostCordisContextLike): Promise<CliPro
     configStore,
     sessionManagerOptions: {
       agyResumeStorePath: join(dirname(configStore.filePath), 'dsh-nexus-agy-sessions.json'),
+      agyPrefixStorePath: join(dirname(configStore.filePath), 'dsh-nexus-agy-prefixes.json'),
       log,
     },
     getAttachments: () => ctx.get?.<AttachmentStoreLike>('attachments'),

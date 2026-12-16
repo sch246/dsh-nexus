@@ -114,6 +114,7 @@ export interface FileBlock {
   type: 'file';
   attachment?: {
     id?: string;
+    attachmentId?: string;
     path?: string;
     filePath?: string;
     filename?: string;

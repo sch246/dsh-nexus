@@ -28,6 +28,7 @@ import {
 } from './image-loader.js';
 import {
   computeMessageFingerprints,
+  computePrefixFingerprints,
   computeStableHash,
   computeToolsFingerprint,
   createStopSequenceFilter,
@@ -85,6 +86,34 @@ export const FALLBACK_AGY_MODELS: readonly DiscoveredCliModel[] = [
 export function resolveAgyCommand(binPath?: string): string {
   const clean = binPath?.trim();
   return clean || 'agy';
+}
+
+const SAFE_AGY_CONVERSATION_ID_RE = /^[a-zA-Z0-9._-]{4,128}$/;
+
+export async function reclaimAgyNativeConversations(
+  nativeIds: readonly string[],
+  binPath?: string,
+  envJson = '',
+  log?: { warn(msg: string): void },
+): Promise<void> {
+  const validIds = [...new Set(nativeIds.map((id) => id.trim()).filter((id) => SAFE_AGY_CONVERSATION_ID_RE.test(id)))];
+  if (validIds.length === 0) return;
+  const envCheck = parseEnvJsonOverride(envJson);
+  if (!envCheck.ok) return;
+  const command = resolveAgyCommand(binPath);
+  const env: NodeJS.ProcessEnv = { ...process.env, ...envCheck.env };
+  const batchSize = 32;
+  for (let i = 0; i < validIds.length; i += batchSize) {
+    const batch = validIds.slice(i, i + batchSize);
+    try {
+      await execCliFile(command, ['conversations', 'clean', '--yes', ...batch], {
+        env,
+        timeout: 15_000,
+      });
+    } catch (err) {
+      log?.warn(`回收淘汰的 AGY 前缀快照失败 (${batch.length} 条): ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
 }
 
 export async function probeAgyCli(binPath?: string, envJson = ''): Promise<CliProbeResult> {
@@ -408,12 +437,9 @@ export class AgyPersistentSession implements ManagedCliSession {
   readonly remoteSessionId: string;
   readonly pid: number | undefined;
   private forkEnabled: boolean;
-  private continuations = 0;
 
   async snapshot(): Promise<string | undefined> {
-    // Preserve the first two verified boundaries, then one in eight.
-    const n = this.continuations++;
-    if (!this.forkEnabled || (n > 1 && n % 8 !== 0)) return;
+    if (!this.forkEnabled) return;
     try {
       const { sessionId } = await this.rpc.request('session/fork', {
         sessionId: this.remoteSessionId, cwd: this.tempDir, mcpServers: [],
@@ -1672,9 +1698,17 @@ export async function runAgyStreamTurn(
     toolsFingerprint: computeToolsFingerprint(options.tools),
   });
 
-  const scope = computeStableHash([options.provider, options.sessionId, sessionSignature,
-    options.model, options.reasoningEffort, process.env.DSH_HOME, process.env.HOME]);
+  const originSessionKey = options.sessionId?.trim()
+    ? CliSessionManager.makeSessionKey(options.provider, options.sessionId.trim())
+    : undefined;
+  const scope = computeStableHash([
+    options.provider,
+    sessionSignature,
+    process.env.DSH_HOME,
+    process.env.HOME,
+  ]);
   const index = sessionManager.agyPrefixes;
+  await index.ensureLoaded();
   const open = (opts?: { forkFrom?: string; resumeFrom?: string }) => createAgyPersistentSession({
     ...(opts?.forkFrom ? { forkFrom: opts.forkFrom } : {}),
     ...(opts?.resumeFrom ? { resumeFrom: opts.resumeFrom } : {}),
@@ -1694,6 +1728,7 @@ export async function runAgyStreamTurn(
         kind: 'agy',
         options,
         sessionSignature,
+        prefixScope: scope,
         toolDirectiveMode: 'native',
         createSession: () => open(),
         resumeSession: async ({ sessionKey, nonSystemMessages, fingerprints }) => {
@@ -1737,20 +1772,97 @@ export async function runAgyStreamTurn(
             return;
           }
         },
-        recoverPrefix: async ({ fingerprints, messages, reason }) => {
+        recoverPrefix: async ({ messages, reason }) => {
           if (attempt || options.signal?.aborted || reason === 'tool_mismatch') return;
-          const hit = index.match(scope, fingerprints);
-          if (!hit || !canCheckpoint(messages.slice(0, hit.count))) return;
-          try {
-            const session = await open({ forkFrom: hit.nativeId });
-            forked = true;
-            return { session, count: hit.count };
-          } catch (err) {
-            if (options.signal?.aborted) throw err;
-            index.forget(scope, hit.digest);
-            forkFailed = true;
-            return;
+          const prefixFingerprints = computePrefixFingerprints(messages);
+          const digestCache = new Map<number, string>();
+          const digestOf = (len: number): string => {
+            let d = digestCache.get(len);
+            if (d === undefined) {
+              d = computeStableHash(prefixFingerprints.slice(0, len));
+              digestCache.set(len, d);
+            }
+            return d;
+          };
+
+          interface ForkCandidate {
+            readonly source: 'prefix' | 'resume_tip';
+            readonly count: number;
+            readonly digest: string;
+            readonly nativeId: string;
+            readonly priority: number;
+            readonly recency: number;
           }
+
+          const candidates: ForkCandidate[] = [];
+          for (const hit of index.matchAll(scope, prefixFingerprints)) {
+            candidates.push({
+              source: 'prefix',
+              count: hit.count,
+              digest: hit.digest,
+              nativeId: hit.nativeId,
+              priority: 1,
+              recency: hit.lastUsedAt,
+            });
+          }
+
+          const resumeEntries = await sessionManager.agyResumeStore.list();
+          for (const { state } of resumeEntries) {
+            if (
+              state.prefixScope !== scope
+              || state.prefixCount === undefined
+              || state.prefixDigest === undefined
+              || state.prefixCount >= prefixFingerprints.length
+            ) {
+              continue;
+            }
+            if (digestOf(state.prefixCount) === state.prefixDigest) {
+              candidates.push({
+                source: 'resume_tip',
+                count: state.prefixCount,
+                digest: state.prefixDigest,
+                nativeId: state.remoteSessionId,
+                priority: 0,
+                recency: state.updatedAt,
+              });
+            }
+          }
+
+          candidates.sort(
+            (a, b) => (b.count - a.count) || (b.priority - a.priority) || (b.recency - a.recency),
+          );
+
+          const seenIds = new Set<string>();
+          let tried = 0;
+          for (const candidate of candidates) {
+            if (seenIds.has(candidate.nativeId)) continue;
+            seenIds.add(candidate.nativeId);
+            if (!canCheckpoint(messages.slice(0, candidate.count))) continue;
+            tried += 1;
+            if (tried > 3) break;
+            try {
+              const session = await open({ forkFrom: candidate.nativeId });
+              if (candidate.source === 'prefix') {
+                index.touch(scope, candidate.digest);
+              }
+              forked = true;
+              return { session, count: candidate.count };
+            } catch (err) {
+              if (options.signal?.aborted) throw err;
+              if (err instanceof Error && err.message === 'Antigravity rejected the requested model') {
+                throw err;
+              }
+              if (candidate.source === 'prefix') {
+                index.forget(scope, candidate.digest, { reclaim: false });
+              }
+              forkFailed = true;
+              const msg = err instanceof Error ? err.message : String(err);
+              if (/unsupported|not implemented|method not found|acp fork unavailable/i.test(msg)) {
+                break;
+              }
+            }
+          }
+          return;
         },
         runTurn: async (ctx) => {
           if (ctx.mode === 'continue') {
@@ -1766,13 +1878,16 @@ export async function runAgyStreamTurn(
           }
           const count = ctx.nonSystemMessages.length - ctx.deltaMessages.length;
           let saved = false;
-          if (ctx.mode === 'continue' && !forked && index.canSave(scope) && !options.signal?.aborted) {
+          if (ctx.mode === 'continue' && count > 0 && !options.signal?.aborted) {
             const prefix = ctx.nonSystemMessages.slice(0, count);
             if (canCheckpoint(prefix)) {
-              const id = await ctx.session.snapshot();
-              if (id && ctx.session.isAlive() && !options.signal?.aborted) {
-                index.save(scope, id, computeMessageFingerprints(prefix));
-                saved = true;
+              const prefixFingerprints = computePrefixFingerprints(prefix);
+              if (!index.has(scope, prefixFingerprints) && index.canSave(scope, prefixFingerprints)) {
+                const id = await ctx.session.snapshot();
+                if (id && ctx.session.isAlive() && !options.signal?.aborted) {
+                  index.save(scope, id, prefixFingerprints, { originSessionKey });
+                  saved = true;
+                }
               }
             }
           }

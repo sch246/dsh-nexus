@@ -1,0 +1,561 @@
+import assert from 'node:assert/strict';
+import { chmodSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { runAgyStreamTurn } from '../src/providers/agy-driver.js';
+import type { RequestMessage, StreamChunk, ToolSchema } from '../src/providers/dsh-llm-types.js';
+import { CliSessionManager } from '../src/providers/session-manager.js';
+import { StreamChunkChannel } from '../src/providers/stream-emitter.js';
+
+const PNG_1X1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+);
+const SHA_IMG = `sha256:${'1'.repeat(64)}`;
+
+async function drainChannel(channel: StreamChunkChannel): Promise<StreamChunk[]> {
+  const chunks: StreamChunk[] = [];
+  for await (const chunk of channel) chunks.push(chunk);
+  return chunks;
+}
+
+function collectText(chunks: readonly StreamChunk[]): string {
+  return chunks
+    .filter((c): c is Extract<StreamChunk, { type: 'text-delta' }> => c.type === 'text-delta')
+    .map((c) => c.text)
+    .join('');
+}
+
+interface MockEvent {
+  pid: number;
+  event: string;
+  sessionId?: string;
+  value?: string;
+  prompt?: string;
+  model?: string;
+  effort?: string;
+}
+
+async function readEvents(logFile: string): Promise<MockEvent[]> {
+  const raw = await readFile(logFile, 'utf8').catch(() => '');
+  return raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => JSON.parse(l) as MockEvent);
+}
+
+async function createMockAgyPrefixScript(dir: string, logFile: string): Promise<string> {
+  const fullPath = join(dir, 'mock-agy-prefix.mjs');
+  const script = `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const logFile = ${JSON.stringify(logFile)};
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+let sessionCounter = 0;
+let currentSessionId = '';
+let activeModel = 'gemini-3-flash';
+let activeEffort = 'medium';
+let bridgeUrl = '';
+let bridgeToken = '';
+
+function logEvent(entry) {
+  appendFileSync(logFile, JSON.stringify({ pid: process.pid, ...entry }) + '\\n', 'utf8');
+}
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\\n');
+}
+
+function buildConfigOptions(model, effort) {
+  return [
+    {
+      id: 'model',
+      category: 'model',
+      currentValue: model,
+      options: [
+        { value: 'gemini-3-flash', name: 'Gemini 3 Flash' },
+        { value: 'gemini-3-pro', name: 'Gemini 3 Pro' },
+      ],
+    },
+    {
+      id: 'thought_level',
+      category: 'thought_level',
+      currentValue: effort,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+    },
+  ];
+}
+
+function extractPromptText(prompt) {
+  if (typeof prompt === 'string') return prompt;
+  if (!Array.isArray(prompt)) return '';
+  return prompt.map((b) => (b.type === 'text' ? b.text : '[IMAGE]')).join('\\n');
+}
+
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          promptCapabilities: { image: true },
+          sessionCapabilities: { resume: {}, load: {}, fork: {} },
+        },
+      },
+    });
+    return;
+  }
+
+  if (msg.method === 'session/new') {
+    sessionCounter += 1;
+    currentSessionId = 'agy_' + process.pid + '_' + sessionCounter;
+    const srv = (msg.params?.mcpServers || [])[0];
+    if (srv) {
+      bridgeUrl = srv.url;
+      bridgeToken = (srv.headers?.[0]?.value || '').replace(/^Bearer\\s+/i, '');
+    }
+    logEvent({ event: 'session/new', sessionId: currentSessionId });
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: currentSessionId, configOptions: buildConfigOptions(activeModel, activeEffort) },
+    });
+    return;
+  }
+
+  if (msg.method === 'session/fork') {
+    const isSnapshot = msg.params?.sessionId === currentSessionId;
+    const nextId = 'fork_' + process.pid + '_' + (++sessionCounter);
+    const srv = (msg.params?.mcpServers || [])[0];
+    if (srv) {
+      bridgeUrl = srv.url;
+      bridgeToken = (srv.headers?.[0]?.value || '').replace(/^Bearer\\s+/i, '');
+    }
+    logEvent({ event: isSnapshot ? 'snapshot' : 'fork', sessionId: msg.params?.sessionId, value: nextId });
+    if (!isSnapshot) currentSessionId = nextId;
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: nextId, configOptions: buildConfigOptions(activeModel, activeEffort) },
+    });
+    return;
+  }
+
+  if (msg.method === 'session/resume') {
+    const srv = (msg.params?.mcpServers || [])[0];
+    if (srv) {
+      bridgeUrl = srv.url;
+      bridgeToken = (srv.headers?.[0]?.value || '').replace(/^Bearer\\s+/i, '');
+    }
+    currentSessionId = msg.params?.sessionId || '';
+    logEvent({ event: 'session/resume', sessionId: currentSessionId });
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: currentSessionId, configOptions: buildConfigOptions(activeModel, activeEffort) },
+    });
+    return;
+  }
+
+  if (msg.method === 'session/set_config_option') {
+    if (msg.params?.configId === 'model') activeModel = msg.params.value;
+    if (msg.params?.configId === 'thought_level') activeEffort = msg.params.value;
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { configOptions: buildConfigOptions(activeModel, activeEffort) },
+    });
+    return;
+  }
+
+  if (msg.method === 'session/prompt') {
+    const promptText = extractPromptText(msg.params?.prompt);
+    logEvent({
+      event: 'session/prompt',
+      sessionId: msg.params?.sessionId,
+      prompt: promptText,
+      model: activeModel,
+      effort: activeEffort,
+    });
+
+    if (promptText.includes('[CALL_FOLD_TOOL]') && !promptText.includes('Compressed group') && bridgeUrl) {
+      // Invoke deferred MCP tool and wait for host result
+      fetch(bridgeUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + bridgeToken,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'tools/call',
+          params: { name: 'context_fold', arguments: { start: 'c1', end: 'c4' } },
+        }),
+      }).then(async (res) => {
+        const json = await res.json().catch(() => ({}));
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: msg.params?.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'tool-resumed:' + JSON.stringify(json) } },
+          },
+        });
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      }).catch(() => {});
+      return;
+    }
+
+    const reply = 'reply:' + activeModel + '/' + activeEffort + ':' + promptText.slice(0, 24);
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: msg.params?.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } },
+      },
+    });
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20 } },
+    });
+  }
+});
+`;
+  await writeFile(fullPath, script, 'utf8');
+  chmodSync(fullPath, 0o755);
+  return fullPath;
+}
+
+test('persisted prefix checkpoints survive service restart, model/effort changes, msg.id rewrites, and sha256 attachments', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-prefix-e2e-'));
+  const logFile = join(dir, 'events.jsonl');
+  const resumePath = join(dir, 'agy-sessions.json');
+  const prefixPath = join(dir, 'agy-prefixes.json');
+  const script = await createMockAgyPrefixScript(dir, logFile);
+
+  const attachments = {
+    async readImageRequest() {
+      return { data: new Uint8Array(PNG_1X1), mediaType: 'image/png', bytes: PNG_1X1.byteLength };
+    },
+  };
+
+  const userImgMsg: RequestMessage = {
+    id: 'ctx_n_1_usr',
+    role: 'user',
+    content: [
+      { type: 'text', text: 'inspect this image' },
+      { type: 'image', attachment: { attachmentId: SHA_IMG, mediaType: 'image/png', bytes: PNG_1X1.byteLength } },
+    ],
+  };
+
+  const manager1 = new CliSessionManager({ agyResumeStorePath: resumePath, agyPrefixStorePath: prefixPath });
+  let reply1 = '';
+  let reply2 = '';
+  try {
+    // Turn 1 (with sha256 image) on gemini-3-flash/low
+    const ch1 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        reasoningEffort: 'low',
+        sessionId: 'sess-alpha',
+        system: 'shared-sys',
+        messages: [userImgMsg],
+      },
+      script,
+      '',
+      10_000,
+      ch1,
+      { sessionManager: manager1, attachments },
+    );
+    reply1 = collectText(await drainChannel(ch1));
+
+    // Turn 2 continues -> snapshots Turn 1 boundary (even though it contains a sha256 image!)
+    const ch2 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        reasoningEffort: 'low',
+        sessionId: 'sess-alpha',
+        system: 'shared-sys',
+        messages: [
+          userImgMsg,
+          { id: 'ctx_n_2_ast', role: 'assistant', content: reply1 },
+          { id: 'ctx_n_3_usr', role: 'user', content: 'second question' },
+        ],
+      },
+      script,
+      '',
+      10_000,
+      ch2,
+      { sessionManager: manager1, attachments },
+    );
+    reply2 = collectText(await drainChannel(ch2));
+    assert.ok(reply2.length > 0);
+  } finally {
+    await manager1.disposeAll();
+  }
+
+  // Simulate full dsh-web restart: brand new CliSessionManager pointing to the same disk files
+  const manager2 = new CliSessionManager({ agyResumeStorePath: resumePath, agyPrefixStorePath: prefixPath });
+  try {
+    // 1. Edit Turn 2 question, switch model+effort to gemini-3-pro/high, and rewrite msg.ids -> must fork persisted Turn 1 snapshot!
+    const traces: Record<string, unknown>[] = [];
+    const ch3 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-pro',
+        reasoningEffort: 'high',
+        sessionId: 'sess-alpha',
+        system: 'shared-sys',
+        messages: [
+          { ...userImgMsg, id: 'ctx_cloned_1_usr' },
+          { id: 'ctx_cloned_2_ast', role: 'assistant', content: reply1 },
+          { id: 'ctx_cloned_3_usr', role: 'user', content: 'edited second question' },
+        ],
+      },
+      script,
+      '',
+      10_000,
+      ch3,
+      {
+        sessionManager: manager2,
+        attachments,
+        logSession: (line) => traces.push(JSON.parse(line)),
+      },
+    );
+    const reply3 = collectText(await drainChannel(ch3));
+    assert.match(reply3, /reply:gemini-3-pro\/high:edited second question/);
+    assert.equal(traces.at(-1)?.mode, 'fork');
+    assert.equal(traces.at(-1)?.matchedMessages, 2);
+
+    // 2. Flush manager2 (simulating clean restart) and verify zero-cost fork from persisted clean resume tip
+    await manager2.disposeAll();
+    const manager3 = new CliSessionManager({ agyResumeStorePath: resumePath, agyPrefixStorePath: prefixPath });
+    try {
+      const tracesTip: Record<string, unknown>[] = [];
+      const ch4 = new StreamChunkChannel();
+      await runAgyStreamTurn(
+        {
+          provider: 'agy-cli',
+          model: 'gemini-3-pro',
+          reasoningEffort: 'medium',
+          sessionId: 'sess-brand-new-branch',
+          system: 'shared-sys',
+          messages: [
+            userImgMsg,
+            { role: 'assistant', content: reply1 },
+            { role: 'user', content: 'edited second question' },
+            { role: 'assistant', content: reply3 },
+            { role: 'user', content: 'continue on brand new session from tip' },
+          ],
+        },
+        script,
+        '',
+        10_000,
+        ch4,
+        {
+          sessionManager: manager3,
+          attachments,
+          logSession: (line) => tracesTip.push(JSON.parse(line)),
+        },
+      );
+      const reply4 = collectText(await drainChannel(ch4));
+      assert.match(reply4, /reply:gemini-3-pro\/medium:continue on brand new/);
+      assert.equal(tracesTip.at(-1)?.mode, 'fork');
+      assert.equal(tracesTip.at(-1)?.matchedMessages, 4);
+    } finally {
+      await manager3.disposeAll();
+    }
+
+    const events = await readEvents(logFile);
+    const prompts = events.filter((e) => e.event === 'session/prompt');
+    assert.equal(prompts[2].prompt, 'edited second question');
+    assert.equal(prompts[2].model, 'gemini-3-pro');
+    assert.equal(prompts[2].effort, 'high');
+    assert.equal(prompts[3].prompt, 'continue on brand new session from tip');
+  } finally {
+    await manager2.disposeAll();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('history-rewriting tool (e.g. compaction/fold) safely forks from pre-rewrite checkpoint when tool results are present, while missing tool results still fail closed', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-prefix-fold-'));
+  const logFile = join(dir, 'events.jsonl');
+  const script = await createMockAgyPrefixScript(dir, logFile);
+  const tools: ToolSchema[] = [
+    {
+      name: 'context_fold',
+      description: 'Fold history range into a summary',
+      parameters: { type: 'object', properties: { start: { type: 'string' }, end: { type: 'string' } } },
+    },
+  ];
+  const manager = new CliSessionManager();
+  try {
+    // Turn 1
+    const ch1 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-fold',
+        tools,
+        messages: [{ role: 'user', content: 'turn 1 stable anchor' }],
+      },
+      script,
+      '',
+      10_000,
+      ch1,
+      { sessionManager: manager },
+    );
+    const r1 = collectText(await drainChannel(ch1));
+
+    // Turn 2 (snapshots Turn 1 boundary!)
+    const ch2 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-fold',
+        tools,
+        messages: [
+          { role: 'user', content: 'turn 1 stable anchor' },
+          { role: 'assistant', content: r1 },
+          { role: 'user', content: 'turn 2 verbose discussion' },
+        ],
+      },
+      script,
+      '',
+      10_000,
+      ch2,
+      { sessionManager: manager },
+    );
+    const r2 = collectText(await drainChannel(ch2));
+
+    // Turn 3 triggers context_fold tool call -> suspends session awaiting tool result
+    const ch3 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-fold',
+        tools,
+        messages: [
+          { role: 'user', content: 'turn 1 stable anchor' },
+          { role: 'assistant', content: r1 },
+          { role: 'user', content: 'turn 2 verbose discussion' },
+          { role: 'assistant', content: r2 },
+          { role: 'user', content: '[CALL_FOLD_TOOL]' },
+        ],
+      },
+      script,
+      '',
+      10_000,
+      ch3,
+      { sessionManager: manager },
+    );
+    const chunks3 = await drainChannel(ch3);
+    assert.deepEqual(chunks3.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
+    const toolCallChunk = chunks3.find(
+      (c): c is Extract<StreamChunk, { type: 'block-end' }> => c.type === 'block-end' && c.block.type === 'tool-call',
+    );
+    assert.ok(toolCallChunk && toolCallChunk.block.type === 'tool-call');
+    const callId = toolCallChunk.block.id;
+
+    // 3A. Missing tool result while rewriting history MUST still fail closed!
+    const chMissing = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-fold',
+        tools,
+        messages: [
+          { role: 'user', content: 'turn 1 stable anchor' },
+          { role: 'assistant', content: r1 },
+          { role: 'user', content: 'branch without returning tool result' },
+        ],
+      },
+      script,
+      '',
+      10_000,
+      chMissing,
+      { sessionManager: manager },
+    );
+    const missingFinish = (await drainChannel(chMissing)).at(-1);
+    assert.ok(missingFinish?.type === 'finish' && missingFinish.reason.kind === 'error');
+    assert.match(missingFinish.reason.failure.message, /Cannot branch while a tool batch awaits its original results/);
+
+    // 3B. Now host supplies the completed tool result AND the rewritten (folded) history after Turn 1 ->
+    //     must safely release the suspended session and fork from Turn 1's snapshot!
+    const traces: Record<string, unknown>[] = [];
+    const ch4 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-fold',
+        tools,
+        messages: [
+          { role: 'user', content: 'turn 1 stable anchor' },
+          { role: 'assistant', content: r1 },
+          { role: 'user', content: '[Summary of turn 2 verbose discussion]' },
+          { role: 'user', content: '[CALL_FOLD_TOOL]' },
+          {
+            role: 'assistant',
+            content: [{ type: 'tool-call', id: callId, name: 'context_fold', arguments: '{"start":"c1","end":"c4"}' }],
+          },
+          {
+            role: 'tool',
+            toolCallId: callId,
+            content: 'Compressed group c1..c4.',
+          },
+        ],
+      },
+      script,
+      '',
+      10_000,
+      ch4,
+      {
+        sessionManager: manager,
+        logSession: (line) => traces.push(JSON.parse(line)),
+      },
+    );
+    const chunks4 = await drainChannel(ch4);
+    assert.deepEqual(chunks4.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+    assert.equal(traces.at(-1)?.mode, 'fork');
+    assert.equal(traces.at(-1)?.matchedMessages, 2);
+
+    const events = await readEvents(logFile);
+    const lastPrompt = events.filter((e) => e.event === 'session/prompt').at(-1);
+    assert.ok(lastPrompt?.prompt);
+    assert.match(lastPrompt.prompt, /\[Summary of turn 2 verbose discussion\]/);
+    assert.match(lastPrompt.prompt, /Compressed group c1\.\.c4\./);
+    assert.doesNotMatch(lastPrompt.prompt, /turn 1 stable anchor/);
+  } finally {
+    await manager.disposeAll();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -12,6 +12,9 @@ export interface AgyResumableState {
   readonly sessionSignature: string;
   readonly committedInputFingerprints: readonly string[];
   readonly lastAssistantOutput?: AssistantMessageSummary;
+  readonly prefixScope?: string;
+  readonly prefixDigest?: string;
+  readonly prefixCount?: number;
   readonly updatedAt: number;
 }
 
@@ -69,15 +72,36 @@ export class AgyResumeStore {
     return this.entries.get(key);
   }
 
+  async list(): Promise<readonly { readonly key: string; readonly state: AgyResumableState }[]> {
+    await this.ensureLoaded();
+    this.pruneInMemory();
+    return [...this.entries.entries()].map(([key, state]) => ({ key, state }));
+  }
+
+  allRemoteSessionIds(): ReadonlySet<string> {
+    const ids = new Set<string>();
+    for (const entry of this.entries.values()) {
+      ids.add(entry.remoteSessionId);
+    }
+    return ids;
+  }
+
   async set(key: string, state: AgyResumableState): Promise<void> {
     await this.ensureLoaded();
     const remoteSessionId = state.remoteSessionId.trim();
     if (!remoteSessionId) return;
+    const prefixScope = state.prefixScope?.trim() || undefined;
+    const prefixDigest = state.prefixDigest?.trim() || undefined;
+    const prefixCount =
+      typeof state.prefixCount === 'number' && Number.isSafeInteger(state.prefixCount) && state.prefixCount > 0
+        ? state.prefixCount
+        : undefined;
     this.entries.set(key, {
       remoteSessionId,
       sessionSignature: state.sessionSignature,
       committedInputFingerprints: [...state.committedInputFingerprints],
       ...(state.lastAssistantOutput ? { lastAssistantOutput: cloneAssistantSummary(state.lastAssistantOutput) } : {}),
+      ...(prefixScope && prefixDigest && prefixCount !== undefined ? { prefixScope, prefixDigest, prefixCount } : {}),
       updatedAt: Number.isFinite(state.updatedAt) ? state.updatedAt : this.now(),
     });
     this.pruneInMemory();
@@ -217,11 +241,18 @@ function normalizePersistedState(raw: unknown): AgyResumableState | undefined {
     return undefined;
   }
   const lastAssistantOutput = normalizeAssistantSummary(rec.lastAssistantOutput);
+  const prefixScope = typeof rec.prefixScope === 'string' && rec.prefixScope.trim() ? rec.prefixScope.trim() : undefined;
+  const prefixDigest = typeof rec.prefixDigest === 'string' && rec.prefixDigest.trim() ? rec.prefixDigest.trim() : undefined;
+  const prefixCount =
+    typeof rec.prefixCount === 'number' && Number.isSafeInteger(rec.prefixCount) && rec.prefixCount > 0
+      ? rec.prefixCount
+      : undefined;
   return {
     remoteSessionId,
     sessionSignature,
     committedInputFingerprints: [...(rec.committedInputFingerprints as string[])],
     ...(lastAssistantOutput ? { lastAssistantOutput } : {}),
+    ...(prefixScope && prefixDigest && prefixCount !== undefined ? { prefixScope, prefixDigest, prefixCount } : {}),
     updatedAt,
   };
 }
