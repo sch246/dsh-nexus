@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { runAgyStreamTurn } from '../src/providers/agy-driver.js';
 import type { RequestMessage, StreamChunk, ToolSchema } from '../src/providers/dsh-llm-types.js';
+import { computeStableHash, computeToolsFingerprint, computeMessageFingerprints, extractSystemAndMessages } from '../src/providers/prompt-serializer.js';
 import { CliSessionManager } from '../src/providers/session-manager.js';
 import { StreamChunkChannel } from '../src/providers/stream-emitter.js';
 
@@ -677,7 +678,7 @@ test('switching branches preserves displaced branch tip in agyPrefixes for zero-
   }
 });
 
-test('signature change (e.g. live tool removal) while awaiting tool results rebuilds safely once results arrive, while missing results still fail closed', async () => {
+test('live tool removal resumes the pending request with appended changes, while missing results still fail closed', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nexus-sig-change-tool-'));
   const logFile = join(dir, 'events.jsonl');
   const script = await createMockAgyPrefixScript(dir, logFile);
@@ -767,7 +768,7 @@ test('signature change (e.g. live tool removal) while awaiting tool results rebu
     assert.match(missingFinish.reason.failure.message, /Cannot branch while a tool batch awaits its original results/);
 
     // 2B. Host supplies the completed tool result plus trailing notice under updatedTools ->
-    //     must safely dispose old suspended session and rebuild under the new signature
+    //     must deliver the change to the suspended request exactly once
     const traces: Record<string, unknown>[] = [];
     const ch3 = new StreamChunkChannel();
     await runAgyStreamTurn(
@@ -807,16 +808,15 @@ test('signature change (e.g. live tool removal) while awaiting tool results rebu
     const chunks3 = await drainChannel(ch3);
     assert.deepEqual(chunks3.at(-1), { type: 'finish', reason: { kind: 'stop' } });
     const r3 = collectText(chunks3);
-    assert.equal(traces.at(-1)?.mode, 'cold');
-    assert.equal(traces.at(-1)?.reason, 'signature_changed');
-    const eventsAfterRebuild = await readEvents(logFile);
-    const promptsAfterRebuild = eventsAfterRebuild.filter((e) => e.event === 'session/prompt');
-    const rebuiltPrompt = promptsAfterRebuild.at(-1);
-    assert.ok(rebuiltPrompt?.prompt);
-    assert.match(rebuiltPrompt.prompt, /background job finished: removable_tool unloaded/);
-    assert.notEqual(rebuiltPrompt.pid, promptsAfterRebuild[0]?.pid);
+    assert.equal(traces.at(-1)?.mode, 'tool-resume');
+    assert.match(r3, /tool-resumed:/);
+    assert.match(r3, /background job finished: removable_tool unloaded/);
+    assert.match(r3, /Tool disabled: removable_tool/);
+    const prompts = (await readEvents(logFile)).filter((e) => e.event === 'session/prompt');
+    assert.equal(prompts.length, 2);
+    assert.equal(prompts[0].pid, prompts[1].pid);
 
-    // 2C. Subsequent turn under updatedTools reuses the newly rebuilt hot session cleanly
+    // The same native session remains usable after handoff.
     const ch4 = new StreamChunkChannel();
     await runAgyStreamTurn(
       {
@@ -842,7 +842,7 @@ test('signature change (e.g. live tool removal) while awaiting tool results rebu
             content: 'background job finished: removable_tool unloaded',
           },
           { role: 'assistant', content: r3 },
-          { role: 'user', content: 'follow-up after rebuild' },
+          { role: 'user', content: 'follow-up after removal' },
         ],
       },
       script,
@@ -858,8 +858,96 @@ test('signature change (e.g. live tool removal) while awaiting tool results rebu
     assert.deepEqual(chunks4.at(-1), { type: 'finish', reason: { kind: 'stop' } });
     assert.equal(traces.at(-1)?.mode, 'continue');
     const eventsAfterFollowup = await readEvents(logFile);
-    assert.equal(eventsAfterFollowup.filter((e) => e.event === 'session/prompt').at(-1)?.pid, rebuiltPrompt.pid);
+    assert.equal(eventsAfterFollowup.filter((e) => e.event === 'session/prompt').at(-1)?.pid, prompts[0].pid);
   } finally {
+    await manager.disposeAll();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('empty, added, edited and removed tools stay on one native conversation across restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-tool-updates-'));
+  const log = join(dir, 'events.jsonl');
+  const script = await createMockAgyPrefixScript(dir, log);
+  const store = { agyResumeStorePath: join(dir, 'resume.json'), agyPrefixStorePath: join(dir, 'prefix.json') };
+  let manager = new CliSessionManager(store);
+  const messages: RequestMessage[] = [];
+  const turn = async (content: string, tools: ToolSchema[]) => {
+    messages.push({ role: 'user', content });
+    const stream = new StreamChunkChannel();
+    await runAgyStreamTurn({ provider: 'agy-cli', sessionId: 'catalog', model: 'gemini-3-flash', messages, tools },
+      script, '', 10000, stream, { sessionManager: manager });
+    const chunks = await drainChannel(stream);
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+    messages.push({ role: 'assistant', content: collectText(chunks) });
+  };
+  const tool = { name: 'search', description: 'search v1', parameters: { type: 'object' } };
+  const changed = { ...tool, description: 'search v2', parameters: { type: 'object', required: ['needle'] } };
+  try {
+    await turn('first message', []);
+    await turn('second', [tool]);
+    await manager.disposeAll();
+    manager = new CliSessionManager(store);
+    await turn('third', [changed]);
+    await turn('fourth', [changed]);
+    await turn('fifth', []);
+    const events = await readEvents(log);
+    const prompts = events.filter(e => e.event === 'session/prompt');
+    assert.equal(events.filter(e => e.event === 'session/new').length, 1);
+    assert.equal(events.filter(e => e.event === 'session/resume').length, 1);
+    assert.equal(new Set(prompts.map(e => e.sessionId)).size, 1);
+    assert.match(prompts[1].prompt!, /search v1/);
+    assert.match(prompts[2].prompt!, /search v2.*needle/);
+    assert.equal(prompts[3].prompt, 'fourth');
+    assert.match(prompts[4].prompt!, /Tool disabled: search/);
+    for (const e of prompts.slice(1)) assert.doesNotMatch(e.prompt!, /first message/);
+  } finally {
+    await manager.disposeAll();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1 recovery verifies the original system and appends only changed tool definitions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-tool-v1-'));
+  const log = join(dir, 'events.jsonl');
+  const script = await createMockAgyPrefixScript(dir, log);
+  const oldHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = dir;
+  const manager = new CliSessionManager();
+  try {
+    const tool = { name: 'plan', description: 'old description', parameters: {} };
+    const fingerprint = computeToolsFingerprint([tool]);
+    await writeFile(join(dir, 'dsh-nexus-agy-legacy-tools.json'), JSON.stringify({
+      version: 1, catalogs: [{ fingerprint, tools: { plan: fingerprint } }],
+    }));
+    const history: RequestMessage[] = [{ role: 'user', content: 'previous question' }];
+    const options = { provider: 'agy-cli', model: 'gemini-3-flash', system: 'original', messages: history, tools: [tool] };
+    const sessionSignature = computeStableHash({ driver: 'agy-acp-v1', binPath: script, env: {},
+      systemPromptHash: computeStableHash(extractSystemAndMessages(options, { toolDirectiveMode: 'native' }).systemPrompt),
+      toolsFingerprint: fingerprint });
+    for (const system of ['original', 'different']) {
+      await manager.agyResumeStore.set(CliSessionManager.makeSessionKey('agy-cli', system), {
+        sessionSignature, remoteSessionId: 'old-' + system, updatedAt: Date.now(),
+        committedInputFingerprints: computeMessageFingerprints(history), lastAssistantOutput: { text: 'answer', toolCallIds: [] },
+      });
+      const stream = new StreamChunkChannel();
+      await runAgyStreamTurn({ ...options, system, sessionId: system, tools: [{ ...tool, description: 'new description' }],
+        messages: [...history, { role: 'assistant', content: 'answer' }, { role: 'user', content: 'next' }],
+      }, script, '', 10000, stream, { sessionManager: manager });
+      assert.deepEqual((await drainChannel(stream)).at(-1), { type: 'finish', reason: { kind: 'stop' } });
+      const request = (await readEvents(log)).filter(e => e.event === 'session/prompt').at(-1)!;
+      if (system === 'original') {
+        assert.equal(request.sessionId, 'old-original');
+        assert.match(request.prompt!, /new description/);
+        assert.doesNotMatch(request.prompt!, /previous question/);
+      } else {
+        assert.notEqual(request.sessionId, 'old-different');
+        assert.match(request.prompt!, /previous question/);
+      }
+    }
+  } finally {
+    if (oldHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = oldHome;
     await manager.disposeAll();
     await rm(dir, { recursive: true, force: true });
   }

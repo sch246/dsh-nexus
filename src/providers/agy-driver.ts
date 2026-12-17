@@ -1,5 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BridgeToolServer, type CapturedToolCall, type McpToolCallResultPayload } from '../bridge/mcp-tool-bridge.js';
@@ -31,6 +31,7 @@ import {
   computePrefixFingerprints,
   computeStableHash,
   computeToolsFingerprint,
+  NATIVE_TOOL_SYSTEM_DIRECTIVE,
   createStopSequenceFilter,
   extractSystemAndMessages,
   type StopSequenceFilter,
@@ -42,6 +43,7 @@ import {
   type SessionTurnOutcome,
 } from './session-manager.js';
 import type { StreamChunkChannel } from './stream-emitter.js';
+import { readToolDigests, type ToolDigests } from './agy-resume-store.js';
 import { canCheckpoint } from './agy-prefix.js';
 import {
   parseToolResultMessage,
@@ -472,6 +474,44 @@ export class AgyPersistentSession implements ManagedCliSession {
   private latestSessionRes: Record<string, unknown>;
   private currentModel: string | undefined;
   private currentEffort: string | undefined;
+  private catalog?: Map<string, string>;
+
+  get toolDigests() {
+    return this.catalog && Object.fromEntries(this.catalog);
+  }
+
+  restoreCatalog(digests?: Readonly<Record<string, string>>): void {
+    if (digests) this.catalog = new Map(Object.entries(digests));
+  }
+
+  prepareCatalog(tools: readonly ToolSchema[], cold: boolean) {
+    const next = new Map(tools.map(tool => [tool.name, computeToolsFingerprint([tool])]));
+    const changes: string[] = [];
+    if (this.catalog) {
+      for (const name of this.catalog.keys()) {
+        if (!next.has(name)) changes.push(`[Tool disabled: ${name}]`);
+      }
+      for (const tool of tools) {
+        if (this.catalog.get(tool.name) !== next.get(tool.name)) {
+          changes.push(`[Tool enabled or updated: ${tool.name}] ${JSON.stringify(tool)}`);
+        }
+      }
+    } else if (!cold) {
+      // A new MCP connection supplies the current schemas on resume or fork.
+      changes.push(`Only these DSH tools are active: ${JSON.stringify([...next.keys()])}`);
+    }
+    return {
+      notice: changes.length ? [
+        "[DSH tool update] Use the current dsh_bridge definitions. For new or changed tools missing from your cached schema, call dsh_dispatch with name and arguments_json (a JSON object string).",
+        ...changes,
+      ].join("\n") : undefined,
+      commit: () => {
+        this.bridge?.replaceTools(tools);
+        this.catalog = next;
+      },
+    };
+  }
+
   private usageUpdate: AgyUsageUpdateSnapshot | undefined;
   private alive = true;
   private closing = false;
@@ -1018,7 +1058,7 @@ async function createAgyPersistentSession(params: {
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
 }): Promise<AgyPersistentSession> {
-  const hasTools = Array.isArray(params.tools) && params.tools.length > 0;
+
   const stderrTail = new TailRingBuffer(40);
 
   let tempDir: string | undefined;
@@ -1027,14 +1067,12 @@ async function createAgyPersistentSession(params: {
   let session: AgyPersistentSession | undefined;
   let initClosing = false;
 
-  const bridge = hasTools
-    ? new BridgeToolServer(params.tools!, {
-        mode: 'deferred',
-        onClientDisconnect: (callId) => {
-          session?.markBridgeClientDisconnected(callId);
-        },
-      })
-    : undefined;
+  // An initially empty catalog can acquire tools without replacing the ACP session.
+  const bridge = new BridgeToolServer(params.tools ?? [], {
+    mode: 'deferred',
+    dynamicTools: true,
+    onClientDisconnect: (callId) => session?.markBridgeClientDisconnected(callId),
+  });
 
   const initTimeoutMs = Math.max(1_000, Math.min(15_000, params.timeoutMs));
 
@@ -1296,6 +1334,7 @@ async function runTurnOnPersistentSession(
     return { keepSession: false };
   }
 
+  const catalog = session.prepareCatalog(options.tools ?? [], mode === 'cold');
   let resolvedToolPayloads: Array<{ callId: string; payload: McpToolCallResultPayload }> | undefined;
   if (mode === 'tool-resume') {
     const parsedTools = toolMessages.map((msg) => parseToolResultMessage(msg));
@@ -1314,6 +1353,7 @@ async function runTurnOnPersistentSession(
               signal: options.signal,
             })
           : [];
+      if (catalog.notice) trailingParts.push({ type: 'text', text: catalog.notice });
       for (let i = 0; i < parsedTools.length; i += 1) {
         const parsed = parsedTools[i];
         const images =
@@ -1468,6 +1508,7 @@ async function runTurnOnPersistentSession(
 
     if (mode === 'tool-resume') {
       if (session.lastUsageUpdate) emitter.pushOccupancy(session.lastUsageUpdate);
+      catalog.commit();
       session.resumeFromToolWait();
       for (const item of resolvedToolPayloads!) {
         const delivered = session.bridge!.resolveToolCall(item.callId, item.payload);
@@ -1503,6 +1544,7 @@ async function runTurnOnPersistentSession(
         builtPrompt,
         mode === 'cold' ? systemPrompt : undefined,
       );
+      if (catalog.notice) promptBlocks.push({ type: 'text', text: catalog.notice });
 
       const reason = agyInputError(promptBlocks);
       if (reason) {
@@ -1510,6 +1552,7 @@ async function runTurnOnPersistentSession(
         emitter.finishError('INVALID_REQUEST', reason);
         return { keepSession: mode === 'continue', preserveCommit: true };
       }
+      catalog.commit();
       session.startPrompt(promptBlocks, timeoutMs);
     }
 
@@ -1697,27 +1740,63 @@ export async function runAgyStreamTurn(
 
   const command = resolveAgyCommand(binPath);
   const { systemPrompt } = extractSystemAndMessages(options, {
-    toolDirectiveMode: 'native',
+    toolDirectiveMode: 'none',
   });
   const sessionSignature = computeStableHash({
-    driver: 'agy-acp-v1',
+    driver: 'agy-acp-dynamic-tools-v2',
     binPath: command,
     env: envCheck.env,
     systemPromptHash: computeStableHash(systemPrompt),
-    toolsFingerprint: computeToolsFingerprint(options.tools),
   });
 
   const originSessionKey = options.sessionId?.trim()
     ? CliSessionManager.makeSessionKey(options.provider, options.sessionId.trim())
     : undefined;
-  const scope = computeStableHash([
+  const scopeFor = (signature: string) => computeStableHash([
     options.provider,
-    sessionSignature,
+    signature,
     process.env.DSH_HOME,
     process.env.HOME,
   ]);
+  const scope = scopeFor(sessionSignature);
+  // v1 included the entire tool catalog. Recompute every other input from the
+  // current request, never trust a precomputed session signature or scope.
+  const oldSignatures = new Map<string, ToolDigests>();
+  const oldScopes = new Map<string, ToolDigests>();
+  const addLegacy = (fingerprint: string, tools: ToolDigests) => {
+    const legacyPrompt = systemPrompt;
+    const signature = computeStableHash({
+      driver: 'agy-acp-v1', binPath: command, env: envCheck.env,
+      systemPromptHash: computeStableHash(fingerprint === 'none' ? legacyPrompt
+        : [legacyPrompt, NATIVE_TOOL_SYSTEM_DIRECTIVE].filter(Boolean).join('\n\n')),
+      toolsFingerprint: fingerprint,
+    });
+    oldSignatures.set(signature, tools);
+    oldScopes.set(scopeFor(signature), tools);
+  };
   const index = sessionManager.agyPrefixes;
   await index.ensureLoaded();
+  let legacyLoaded = false;
+  async function loadLegacy() {
+    if (legacyLoaded) return;
+    legacyLoaded = true;
+    addLegacy(computeToolsFingerprint(options.tools), Object.fromEntries(
+      (options.tools ?? []).map(tool => [tool.name, computeToolsFingerprint([tool])]),
+    ));
+    if (!process.env.DSH_HOME) return;
+    const path = join(process.env.DSH_HOME, 'dsh-nexus-agy-legacy-tools.json');
+    try {
+      const file = asRecord(JSON.parse(await readFile(path, 'utf8')));
+      if (file.version !== 1 || !Array.isArray(file.catalogs)) return;
+      for (const raw of file.catalogs.slice(0, 64)) {
+        const { fingerprint, tools } = asRecord(raw);
+        const digests = readToolDigests(tools);
+        if (digests && typeof fingerprint === 'string' && /^[a-f0-9]{64}$/.test(fingerprint)) {
+          addLegacy(fingerprint, digests);
+        }
+      }
+    } catch { /* A missing or damaged migration file cannot authorize extra matches. */ }
+  }
   const open = (opts?: { forkFrom?: string; resumeFrom?: string }) => createAgyPersistentSession({
     ...(opts?.forkFrom ? { forkFrom: opts.forkFrom } : {}),
     ...(opts?.resumeFrom ? { resumeFrom: opts.resumeFrom } : {}),
@@ -1744,9 +1823,13 @@ export async function runAgyStreamTurn(
           if (attempt || options.signal?.aborted) return;
           const saved = await sessionManager.agyResumeStore.get(sessionKey);
           if (!saved) return;
+          if (saved.sessionSignature !== sessionSignature) {
+            await loadLegacy();
+            if (!oldSignatures.has(saved.sessionSignature) || (saved.prefixScope && saved.prefixScope !== scopeFor(saved.sessionSignature))) return;
+          }
           const resumePlan = planSessionContinuation({
             existing: {
-              sessionSignature: saved.sessionSignature,
+              sessionSignature,
               committedInputFingerprints: saved.committedInputFingerprints,
               ...(saved.lastAssistantOutput ? { lastAssistantOutput: saved.lastAssistantOutput } : {}),
               awaitingToolCallIds: [],
@@ -1759,13 +1842,14 @@ export async function runAgyStreamTurn(
           if (resumePlan.kind !== 'continue') return;
           try {
             const session = await open({ resumeFrom: saved.remoteSessionId });
+            session.restoreCatalog(saved.toolDigests ?? oldSignatures.get(saved.sessionSignature));
             resumed = true;
             return {
               session,
               deltaMessages: resumePlan.deltaMessages,
               nextCommittedPrefix: resumePlan.nextCommittedPrefix,
               priorCommitState: {
-                sessionSignature: saved.sessionSignature,
+                sessionSignature,
                 committedInputFingerprints: saved.committedInputFingerprints,
                 ...(saved.lastAssistantOutput ? { lastAssistantOutput: saved.lastAssistantOutput } : {}),
                 awaitingToolCallIds: [],
@@ -1796,6 +1880,8 @@ export async function runAgyStreamTurn(
 
           interface ForkCandidate {
             readonly source: 'prefix' | 'resume_tip';
+            readonly scope: string;
+            readonly toolDigests?: Readonly<Record<string, string>>;
             readonly count: number;
             readonly digest: string;
             readonly nativeId: string;
@@ -1803,22 +1889,23 @@ export async function runAgyStreamTurn(
             readonly recency: number;
           }
 
+          await loadLegacy();
           const candidates: ForkCandidate[] = [];
-          for (const hit of index.matchAll(scope, prefixFingerprints)) {
-            candidates.push({
-              source: 'prefix',
-              count: hit.count,
-              digest: hit.digest,
-              nativeId: hit.nativeId,
-              priority: 1,
-              recency: hit.lastUsedAt,
-            });
+          for (const matchedScope of [scope, ...oldScopes.keys()]) {
+            for (const hit of index.matchAll(matchedScope, prefixFingerprints)) {
+              candidates.push({
+                source: 'prefix', scope: matchedScope,
+                count: hit.count, digest: hit.digest, nativeId: hit.nativeId,
+                toolDigests: hit.toolDigests ?? oldScopes.get(matchedScope),
+                priority: 1, recency: hit.lastUsedAt,
+              });
+            }
           }
 
           const resumeEntries = await sessionManager.agyResumeStore.list();
           for (const { state } of resumeEntries) {
             if (
-              state.prefixScope !== scope
+              !state.prefixScope || (state.prefixScope !== scope && !oldScopes.has(state.prefixScope))
               || state.prefixCount === undefined
               || state.prefixDigest === undefined
               || state.prefixCount >= prefixFingerprints.length
@@ -1827,10 +1914,11 @@ export async function runAgyStreamTurn(
             }
             if (digestOf(state.prefixCount) === state.prefixDigest) {
               candidates.push({
-                source: 'resume_tip',
+                source: 'resume_tip', scope: state.prefixScope,
                 count: state.prefixCount,
                 digest: state.prefixDigest,
                 nativeId: state.remoteSessionId,
+                toolDigests: state.toolDigests ?? oldScopes.get(state.prefixScope),
                 priority: 0,
                 recency: state.updatedAt,
               });
@@ -1852,8 +1940,9 @@ export async function runAgyStreamTurn(
             try {
               const session = await open({ forkFrom: candidate.nativeId });
               if (candidate.source === 'prefix') {
-                index.touch(scope, candidate.digest);
+                index.touch(candidate.scope, candidate.digest);
               }
+              session.restoreCatalog(candidate.toolDigests);
               forked = true;
               return { session, count: candidate.count };
             } catch (err) {
@@ -1862,7 +1951,7 @@ export async function runAgyStreamTurn(
                 throw err;
               }
               if (candidate.source === 'prefix') {
-                index.forget(scope, candidate.digest, { reclaim: false });
+                index.forget(candidate.scope, candidate.digest, { reclaim: false });
               }
               forkFailed = true;
               const msg = err instanceof Error ? err.message : String(err);
@@ -1894,7 +1983,7 @@ export async function runAgyStreamTurn(
               if (!index.has(scope, prefixFingerprints) && index.canSave(scope, prefixFingerprints)) {
                 const id = await ctx.session.snapshot();
                 if (id && ctx.session.isAlive() && !options.signal?.aborted) {
-                  index.save(scope, id, prefixFingerprints, { originSessionKey });
+                  index.save(scope, id, prefixFingerprints, { originSessionKey, toolDigests: ctx.session.toolDigests });
                   saved = true;
                 }
               }

@@ -165,6 +165,69 @@ test('BridgeToolServer deferred mode supports multi-batch suspended calls, nativ
   }
 });
 
+test('replaceTools preserves pending calls and supports clients with a cached AGY dispatcher', { timeout: 5000 }, async () => {
+  const bridge = new BridgeToolServer([], { mode: 'deferred', dynamicTools: true });
+  await bridge.start();
+  const url = bridge.url;
+  const headers = { Authorization: `Bearer ${bridge.token}`, 'Content-Type': 'application/json' };
+  async function rpc(method: string, params = {}) {
+    const response = await fetch(url, {
+      method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+    return await response.json() as { result: { tools: { name: string }[] }; error?: { code: number } };
+  }
+  const tool = (name: string) => ({ name, description: name, parameters: { type: 'object' } });
+  const payload = { content: [{ type: 'text' as const, text: 'done' }], isError: false };
+  try {
+    const cached = (await rpc('tools/list')).result.tools;
+    assert.deepEqual(cached.map((t) => t.name), ['dsh_dispatch']);
+    const dispatch = (name: string, arguments_json = '{}') => rpc('tools/call', {
+      name: `mcp__dsh_bridge__${cached[0].name}`, arguments: { name, arguments_json }, _meta: { toolUseId: 'new' },
+    });
+    bridge.replaceTools([tool('old')]);
+    const first = bridge.beginBatch({ expectedCallIds: ['old'] });
+    const pending = rpc('tools/call', { name: 'old', _meta: { toolUseId: 'old' } });
+    assert.equal((await first)[0].name, 'old');
+
+    const second = bridge.beginBatch({ expectedCallIds: ['new'] });
+    bridge.replaceTools([tool('ns.new/v2')]);
+    assert.equal(bridge.isPendingCallAlive('old'), true);
+    assert.equal((await rpc('tools/call', { name: 'old' })).error?.code, -32602);
+    assert.equal((await dispatch('old')).error?.code, -32602);
+    assert.equal((await dispatch('ns.new/v2', '[]')).error?.code, -32602);
+    assert.equal((await dispatch('ns.new/v2', '{')).error?.code, -32602);
+    const current = dispatch('ns.new/v2', '{ "path": "a" }');
+    assert.deepEqual(await second, [{ id: 'new', name: 'ns.new/v2', arguments: '{"path":"a"}' }]);
+    const listed = (await rpc('tools/list')).result.tools;
+    assert.deepEqual(listed[0], cached[0]);
+    assert.equal(listed.length, 2);
+    assert.equal(bridge.resolveOriginalToolName(listed[1].name), 'ns.new/v2');
+    bridge.replaceTools([]);
+    assert.equal(bridge.resolveOriginalToolName(listed[1].name), undefined);
+    assert.equal(bridge.resolveToolCall('new', payload), true);
+    assert.equal(bridge.resolveToolCall('old', payload), true);
+    assert.deepEqual((await current).result, payload);
+    assert.deepEqual((await pending).result, payload);
+  } finally {
+    await bridge.stop();
+  }
+});
+
+test('replaceTools never reassigns a cached alias and leaves dispatch opt-in', () => {
+  const tool = (name: string) => ({ name, description: name, parameters: {} });
+  const bridge = new BridgeToolServer([tool('a.b')]);
+  assert.equal(bridge.resolveOriginalToolName('tool_0_a_b'), 'a.b');
+  bridge.replaceTools([tool('added'), tool('a.b')]);
+  assert.equal(bridge.resolveOriginalToolName('tool_0_a_b'), 'a.b');
+  bridge.replaceTools([tool('a/b'), tool('added')]);
+  assert.equal(bridge.resolveOriginalToolName('tool_0_a_b'), undefined);
+  assert.equal(bridge.resolveOriginalToolName('dsh_dispatch'), undefined);
+  assert.deepEqual(bridge.recordExternalCapture([
+    { name: 'tool_0_a_b', arguments: {} },
+    { id: 'ok', name: 'added', arguments: {} },
+  ]), [{ id: 'ok', name: 'added', arguments: '{}' }]);
+});
+
 test('tool-result-format maps DSH tool results to Codex dynamicTools and MCP payloads', () => {
   const { specs, dynamicToOriginal } = buildCodexDynamicToolSpecs([
     { name: 'ns:read.file', description: 'Read file', parameters: { properties: { p: { type: 'string' } } } },

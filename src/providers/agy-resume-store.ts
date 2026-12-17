@@ -7,7 +7,15 @@ const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const DEFAULT_MAX_PERSISTED_SESSIONS = 256;
 const DEFAULT_PERSISTED_TTL_MS = 30 * 24 * 60 * 60_000;
 
+export type ToolDigests = Readonly<Record<string, string>>;
+
+export function readToolDigests(value: unknown): ToolDigests | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  if (Object.values(value).every(v => typeof v === 'string')) return value as ToolDigests;
+}
+
 export interface AgyResumableState {
+  readonly toolDigests?: ToolDigests;
   readonly remoteSessionId: string;
   readonly sessionSignature: string;
   readonly committedInputFingerprints: readonly string[];
@@ -99,6 +107,7 @@ export class AgyResumeStore {
     this.entries.set(key, {
       remoteSessionId,
       sessionSignature: state.sessionSignature,
+      toolDigests: state.toolDigests,
       committedInputFingerprints: [...state.committedInputFingerprints],
       ...(state.lastAssistantOutput ? { lastAssistantOutput: cloneAssistantSummary(state.lastAssistantOutput) } : {}),
       ...(prefixScope && prefixDigest && prefixCount !== undefined ? { prefixScope, prefixDigest, prefixCount } : {}),
@@ -250,6 +259,7 @@ function normalizePersistedState(raw: unknown): AgyResumableState | undefined {
   return {
     remoteSessionId,
     sessionSignature,
+    toolDigests: readToolDigests(rec.toolDigests),
     committedInputFingerprints: [...(rec.committedInputFingerprints as string[])],
     ...(lastAssistantOutput ? { lastAssistantOutput } : {}),
     ...(prefixScope && prefixDigest && prefixCount !== undefined ? { prefixScope, prefixDigest, prefixCount } : {}),

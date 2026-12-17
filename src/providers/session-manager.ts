@@ -23,6 +23,7 @@ export interface ManagedCliSession {
   readonly providerId: string;
   readonly sessionId: string;
   readonly remoteSessionId?: string;
+  readonly toolDigests?: Readonly<Record<string, string>>;
   readonly pid?: number;
   readonly sessionSignature: string;
   isAlive(): boolean;
@@ -424,7 +425,7 @@ export class CliSessionManager {
       previous.remoteSessionId,
       previous.prefixDigest,
       previous.prefixCount,
-      { originSessionKey: key },
+      { originSessionKey: key, toolDigests: previous.toolDigests },
     );
   }
 
@@ -686,6 +687,7 @@ export class CliSessionManager {
             }
             await this.agyResumeStore.set(key, {
               remoteSessionId: session.remoteSessionId,
+              toolDigests: session.toolDigests,
               sessionSignature: nextCommitState.sessionSignature,
               committedInputFingerprints: nextCommitState.committedInputFingerprints,
               ...(nextCommitState.lastAssistantOutput ? { lastAssistantOutput: nextCommitState.lastAssistantOutput } : {}),

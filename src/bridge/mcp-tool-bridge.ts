@@ -24,6 +24,8 @@ export interface BridgeToolServerOptions {
   readonly maxCoalesceMs?: number;
   readonly serverName?: string;
   readonly mode?: BridgeToolServerMode;
+  /** Also advertise a stable dispatcher for AGY clients that cache tools/list. */
+  readonly dynamicTools?: boolean;
   readonly onClientDisconnect?: (callId: string) => void;
 }
 
@@ -72,6 +74,19 @@ interface SseClient {
 }
 
 const SAFE_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const DISPATCH_TOOL: MappedBridgeTool = {
+  bridgeName: 'dsh_dispatch',
+  originalName: 'dsh_dispatch',
+  description: 'Call a tool from the latest DSH catalog by its exact original name, even if the cached MCP list is stale.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Exact DSH tool name from the current catalog.' },
+      arguments_json: { type: 'string', description: 'JSON-encoded argument object. Use "{}" for no arguments.' },
+    },
+    required: ['name', 'arguments_json'],
+  },
+};
 
 /**
  * Ephemeral caller-authenticated loopback MCP bridge bound per single model request.
@@ -86,8 +101,11 @@ export class BridgeToolServer {
   private readonly serverName: string;
   private readonly mode: BridgeToolServerMode;
   private readonly onClientDisconnect: ((callId: string) => void) | undefined;
-  private readonly bridgeTools: MappedBridgeTool[] = [];
-  private readonly bridgeToOriginal = new Map<string, string>();
+  private readonly dynamicTools: boolean;
+  // Cached MCP aliases must never start calling a different tool after a catalog change.
+  private readonly aliasOwners = new Map<string, string>();
+  private bridgeTools = new Map<string, MappedBridgeTool>();
+  private originalNames = new Set<string>();
   private readonly captured: CapturedToolCall[] = [];
   private readonly heldResponders: HeldCallResponder[] = [];
   private readonly pendingDeferredCalls = new Map<string, PendingDeferredCall>();
@@ -112,27 +130,8 @@ export class BridgeToolServer {
     this.mode = options.mode ?? 'handoff';
     this.onClientDisconnect = options.onClientDisconnect;
 
-    const usedNames = new Set<string>();
-    for (let i = 0; i < tools.length; i += 1) {
-      const tool = tools[i];
-      let candidate = SAFE_TOOL_NAME_RE.test(tool.name)
-        ? tool.name
-        : `tool_${i}_${tool.name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}`;
-      if (!candidate) candidate = `tool_${i}`;
-      let suffix = 1;
-      while (usedNames.has(candidate)) {
-        const tag = `_${suffix++}`;
-        candidate = `${candidate.slice(0, Math.max(1, 64 - tag.length))}${tag}`;
-      }
-      usedNames.add(candidate);
-      this.bridgeToOriginal.set(candidate, tool.name);
-      this.bridgeTools.push({
-        bridgeName: candidate,
-        originalName: tool.name,
-        description: tool.description || tool.name,
-        inputSchema: normalizeInputSchema(tool.parameters),
-      });
-    }
+    this.dynamicTools = options.dynamicTools === true;
+    this.replaceTools(tools);
 
     this.waitPromise = new Promise<CapturedToolCall[]>((resolve, reject) => {
       this.resolveWait = resolve;
@@ -140,6 +139,37 @@ export class BridgeToolServer {
     });
     // Prevent unhandled rejection if caller doesn't await waitForCapturedCalls before stop()
     this.waitPromise.catch(() => {});
+  }
+
+  /** Only future calls use the replacement catalog. Captured calls keep their original routing. */
+  replaceTools(tools: readonly ToolSchema[]): void {
+    const next = new Map<string, MappedBridgeTool>();
+    const previousAliases = new Map<string, string>();
+    for (const tool of this.bridgeTools.values()) {
+      if (tool !== DISPATCH_TOOL) previousAliases.set(tool.originalName, tool.bridgeName);
+    }
+    if (this.dynamicTools) next.set(DISPATCH_TOOL.bridgeName, DISPATCH_TOOL);
+    for (let i = 0; i < tools.length; i += 1) {
+      const tool = tools[i];
+      const base = previousAliases.get(tool.name) ?? (SAFE_TOOL_NAME_RE.test(tool.name)
+        ? tool.name
+        : `tool_${i}_${tool.name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}`);
+      let candidate = base;
+      let suffix = 1;
+      while (next.has(candidate) || (this.aliasOwners.has(candidate) && this.aliasOwners.get(candidate) !== tool.name)) {
+        const tag = `_${suffix++}`;
+        candidate = `${base.slice(0, 64 - tag.length)}${tag}`;
+      }
+      this.aliasOwners.set(candidate, tool.name);
+      next.set(candidate, {
+        bridgeName: candidate,
+        originalName: tool.name,
+        description: tool.description || tool.name,
+        inputSchema: normalizeInputSchema(tool.parameters),
+      });
+    }
+    this.bridgeTools = next;
+    this.originalNames = new Set(tools.map((tool) => tool.name));
   }
 
   get token(): string {
@@ -365,9 +395,13 @@ export class BridgeToolServer {
   }
 
   resolveOriginalToolName(rawName: string): string | undefined {
+    return this.lookupTool(rawName)?.originalName;
+  }
+
+  private lookupTool(rawName: string): MappedBridgeTool | undefined {
     const trimmed = rawName.trim();
     if (!trimmed) return undefined;
-    const direct = this.bridgeToOriginal.get(trimmed);
+    const direct = this.bridgeTools.get(trimmed);
     if (direct !== undefined) return direct;
 
     // Strip standard MCP prefixes emitted by Claude Code / CLI transports
@@ -382,11 +416,31 @@ export class BridgeToolServer {
     for (const prefix of prefixes) {
       if (trimmed.startsWith(prefix)) {
         const stripped = trimmed.slice(prefix.length);
-        const mapped = this.bridgeToOriginal.get(stripped);
+        const mapped = this.bridgeTools.get(stripped);
         if (mapped !== undefined) return mapped;
       }
     }
     return undefined;
+  }
+
+  private resolveCall(rawName: string, args: unknown): Pick<CapturedToolCall, 'name' | 'arguments'> | string {
+    const tool = this.lookupTool(rawName);
+    if (!tool) return `Unknown bridged tool: ${rawName}`;
+    if (tool !== DISPATCH_TOOL) {
+      return { name: tool.originalName, arguments: serializeToolArguments(args) };
+    }
+    if (!isPlainObject(args) || typeof args.name !== 'string' || !this.originalNames.has(args.name)) {
+      return 'dsh_dispatch requires an exact tool name from the current DSH catalog.';
+    }
+    if (typeof args.arguments_json === 'string') {
+      try {
+        const parsed: unknown = JSON.parse(args.arguments_json);
+        if (isPlainObject(parsed)) return { name: args.name, arguments: JSON.stringify(parsed) };
+      } catch {
+        // Invalid JSON and non-object values get the same corrective message.
+      }
+    }
+    return 'dsh_dispatch requires arguments_json to be a JSON-encoded object.';
   }
 
   /**
@@ -396,12 +450,11 @@ export class BridgeToolServer {
   recordExternalCapture(calls: readonly { id?: string; name: string; arguments: unknown }[]): CapturedToolCall[] {
     const accepted: CapturedToolCall[] = [];
     for (const call of calls) {
-      const originalName = this.resolveOriginalToolName(call.name);
-      if (!originalName) continue;
+      const resolved = this.resolveCall(call.name, call.arguments);
+      if (typeof resolved === 'string') continue;
       const recorded: CapturedToolCall = {
         id: call.id?.trim() || `call_${randomUUID().replace(/-/g, '').slice(0, 20)}`,
-        name: originalName,
-        arguments: serializeToolArguments(call.arguments),
+        ...resolved,
       };
       this.captured.push(recorded);
       accepted.push(recorded);
@@ -594,7 +647,7 @@ export class BridgeToolServer {
         jsonrpc: '2.0',
         id: id ?? null,
         result: {
-          tools: this.bridgeTools.map((t) => ({
+          tools: Array.from(this.bridgeTools.values(), (t) => ({
             name: t.bridgeName,
             description: t.description,
             inputSchema: t.inputSchema,
@@ -605,12 +658,12 @@ export class BridgeToolServer {
 
     if (method === 'tools/call') {
       const rawName = typeof params.name === 'string' ? params.name : '';
-      const originalName = this.resolveOriginalToolName(rawName);
-      if (!originalName) {
+      const resolved = this.resolveCall(rawName, params.arguments);
+      if (typeof resolved === 'string') {
         return {
           jsonrpc: '2.0',
           id: id ?? null,
-          error: { code: -32602, message: `Unknown bridged tool: ${rawName}` },
+          error: { code: -32602, message: resolved },
         };
       }
 
@@ -622,8 +675,7 @@ export class BridgeToolServer {
 
       const call: CapturedToolCall = {
         id: nativeCallId || `call_${randomUUID().replace(/-/g, '').slice(0, 20)}`,
-        name: originalName,
-        arguments: serializeToolArguments(params.arguments),
+        ...resolved,
       };
 
       if (this.mode === 'deferred') {

@@ -1,3 +1,4 @@
+import { readToolDigests, type ToolDigests } from './agy-resume-store.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -21,6 +22,7 @@ export interface PrefixCheckpoint {
   readonly nativeId: string;
   readonly createdAt: number;
   lastUsedAt: number;
+  readonly toolDigests?: ToolDigests;
   readonly originSessionKey?: string;
 }
 
@@ -126,7 +128,7 @@ export class AgyPrefixIndex {
     scope: string,
     nativeId: string,
     fingerprints: readonly string[],
-    opts?: { readonly originSessionKey?: string },
+    opts?: { readonly originSessionKey?: string; readonly toolDigests?: ToolDigests },
   ): void {
     if (fingerprints.length === 0) return;
     this.saveDigest(scope, nativeId, computeStableHash(fingerprints), fingerprints.length, opts);
@@ -137,7 +139,7 @@ export class AgyPrefixIndex {
     nativeId: string,
     digest: string,
     count: number,
-    opts?: { readonly originSessionKey?: string },
+    opts?: { readonly originSessionKey?: string; readonly toolDigests?: ToolDigests },
   ): void {
     const cleanScope = scope.trim();
     const cleanId = nativeId.trim();
@@ -157,6 +159,7 @@ export class AgyPrefixIndex {
           count,
           digest: cleanDigest,
           nativeId: cleanId,
+          ...(opts?.toolDigests ? { toolDigests: opts.toolDigests } : {}),
           createdAt: now,
           lastUsedAt: now,
           ...(opts?.originSessionKey?.trim() ? { originSessionKey: opts.originSessionKey.trim() } : {}),
@@ -173,6 +176,7 @@ export class AgyPrefixIndex {
       count,
       digest: cleanDigest,
       nativeId: cleanId,
+      ...(opts?.toolDigests ? { toolDigests: opts.toolDigests } : {}),
       createdAt: now,
       lastUsedAt: now,
       ...(originSessionKey ? { originSessionKey } : {}),
@@ -483,6 +487,7 @@ function normalizeCheckpoint(raw: unknown): PrefixCheckpoint | undefined {
     count,
     digest,
     nativeId,
+    toolDigests: readToolDigests(rec.toolDigests),
     createdAt,
     lastUsedAt,
     ...(originSessionKey ? { originSessionKey } : {}),

@@ -33,7 +33,7 @@ const TOOL_BRIDGE_SYSTEM_DIRECTIVE = [
   '- Calling a `dsh_bridge` tool immediately hands the call back to DSH; wait for the host to return the tool result on the next turn.',
 ].join('\n');
 
-const NATIVE_TOOL_SYSTEM_DIRECTIVE = [
+export const NATIVE_TOOL_SYSTEM_DIRECTIVE = [
   '[DSH Runtime Tools]',
   '- You are serving as the model backend for DeepSeek Harness (DSH).',
   '- When you need to inspect files, run code, or execute actions, call ONLY the tools provided by DSH (or the `dsh_bridge` MCP server).',
