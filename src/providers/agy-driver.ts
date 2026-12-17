@@ -1356,6 +1356,7 @@ async function runTurnOnPersistentSession(
       const trailingParts: MultimodalPart[] =
         trailingMessages.length > 0
           ? await buildTrailingHostContextParts(trailingMessages, {
+              highlightUserUpdates: true,
               attachments: turnContext?.attachments,
               signal: options.signal,
             })

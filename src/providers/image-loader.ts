@@ -310,12 +310,18 @@ export const TRAILING_HOST_CONTEXT_HEADER = '[Additional host message received a
  */
 export async function buildTrailingHostContextParts(
   messages: readonly RequestMessage[],
-  options: LoadImageOptions = {},
+  options: LoadImageOptions & { readonly highlightUserUpdates?: boolean } = {},
 ): Promise<MultimodalPart[]> {
   if (messages.length === 0) {
     return [];
   }
 
+  // DSH also uses the user role for runtime context and agent notifications.
+  const fromUser = (msg: RequestMessage) => msg.role === 'user' && msg.source?.kind === 'user';
+  const highlight = options.highlightUserUpdates && messages.some(fromUser);
+  const header = !highlight ? TRAILING_HOST_CONTEXT_HEADER
+    : messages.length === 1 ? '[NEW USER MESSAGE - consider before next action]'
+    : '[DSH updates - consider USER input before acting]';
   const parts: MultimodalPart[] = [];
   const pushText = (text: string) => {
     if (!text) return;
@@ -365,7 +371,9 @@ export async function buildTrailingHostContextParts(
     for (let i = 0; i < messages.length; i += 1) {
       const msg = messages[i];
       if (i > 0) pushText('\n\n');
-      const { openTag, closeTag } = getMessageTags(msg);
+      const { openTag, closeTag } = highlight && msg.role === 'user'
+        ? fromUser(msg) ? { openTag: '<USER>', closeTag: '</USER>' } : { openTag: '<host>', closeTag: '</host>' }
+        : getMessageTags(msg);
       pushText(`${openTag}\n`);
       await renderMessageBlocks(msg);
       pushText(`\n${closeTag}`);
@@ -379,10 +387,10 @@ export async function buildTrailingHostContextParts(
   if (parts[0].type === 'text') {
     parts[0] = {
       type: 'text',
-      text: `${TRAILING_HOST_CONTEXT_HEADER}\n${parts[0].text}`,
+      text: `${header}\n${parts[0].text}`,
     };
   } else {
-    parts.unshift({ type: 'text', text: TRAILING_HOST_CONTEXT_HEADER });
+    parts.unshift({ type: 'text', text: header });
   }
 
   return parts;
