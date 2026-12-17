@@ -429,8 +429,7 @@ export class CliSessionManager {
     );
   }
 
-  private handleAgyReclaim(candidateIds: readonly string[]): void {
-    if (!this.reclaimAgyNativeSessions || candidateIds.length === 0) return;
+  protectedAgyIds(): ReadonlySet<string> {
     const protectedIds = new Set<string>(this.agyResumeStore.allRemoteSessionIds());
     for (const id of this.agyPrefixes.allNativeIds()) {
       protectedIds.add(id);
@@ -440,6 +439,12 @@ export class CliSessionManager {
         protectedIds.add(entry.session.remoteSessionId);
       }
     }
+    return protectedIds;
+  }
+
+  private handleAgyReclaim(candidateIds: readonly string[]): void {
+    if (!this.reclaimAgyNativeSessions || candidateIds.length === 0) return;
+    const protectedIds = this.protectedAgyIds();
     const orphans = candidateIds.filter((id) => id && !protectedIds.has(id));
     if (orphans.length === 0) return;
     try {
@@ -447,6 +452,15 @@ export class CliSessionManager {
     } catch {
       // Best-effort cleanup must never disrupt normal turns.
     }
+  }
+
+  // Serialize selection and fork with writes to the mutable source tip only.
+  async withAgyForkSource<T>(key: string, signal: AbortSignal | undefined, fork: () => Promise<T>): Promise<T> {
+    return this.withKeyLock(key, signal, async () => {
+      if (this.disposed) throw createDisposedError();
+      await Promise.all([this.agyResumeStore.ensureLoaded(), this.agyPrefixes.ensureLoaded(true)]);
+      return fork();
+    });
   }
 
   static makeSessionKey(providerId: string, sessionId: string): string {
@@ -877,11 +891,11 @@ export class CliSessionManager {
     }
   }
 
-  private async withKeyLock(
+  private async withKeyLock<T>(
     key: string,
     signal: AbortSignal | undefined,
-    fn: () => Promise<void>,
-  ): Promise<void> {
+    fn: () => Promise<T>,
+  ): Promise<T> {
     const prev = this.locks.get(key) ?? Promise.resolve();
     let release!: () => void;
     const nextTail = new Promise<void>((resolve) => {
@@ -897,7 +911,7 @@ export class CliSessionManager {
       if (signal?.aborted) {
         throw createAbortError();
       }
-      await fn();
+      return await fn();
     } finally {
       if (acquired) {
         release();

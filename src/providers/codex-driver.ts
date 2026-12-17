@@ -1489,7 +1489,9 @@ export async function runCodexStreamTurn(
     return;
   }
 
-  const sessionManager = turnContext?.sessionManager;
+  const isolated = options.execution?.mode === 'isolated';
+  if (isolated) options = { ...options, tools: [] };
+  const sessionManager = isolated ? undefined : turnContext?.sessionManager;
   if (!sessionManager) {
     await runCodexEphemeralTurn(options, binPath, timeoutMs, emitter, turnContext);
     return;

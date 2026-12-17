@@ -709,6 +709,9 @@ export class AgyPersistentSession implements ManagedCliSession {
 
     if (msg.id !== undefined) {
       handleAgyServerRequest(this.rpc, this.bridge, msg.id, msg.method, params);
+      if (!this.bridge && msg.method === 'session/request_permission') {
+        this.activeTurn?.onPromptRejected(new Error('Tool permission denied during isolated Antigravity inference'));
+      }
       return;
     }
 
@@ -730,7 +733,9 @@ export class AgyPersistentSession implements ManagedCliSession {
       const turn = this.activeTurn;
       if (!turn || turn.emitter.hasEnded) return;
 
-      if (kind === 'agent_thought_chunk') {
+      if (!this.bridge && (kind === 'tool_call' || kind === 'tool_call_update')) {
+        turn.onPromptRejected(new Error('Tool call forbidden during isolated Antigravity inference'));
+      } else if (kind === 'agent_thought_chunk') {
         const content = asRecord(update.content);
         if (typeof content.text === 'string' && content.text) {
           turn.emitter.pushReasoningDelta(content.text);
@@ -1046,6 +1051,7 @@ export class AgyPersistentSession implements ManagedCliSession {
 
 async function createAgyPersistentSession(params: {
   readonly forkFrom?: string;
+  readonly claimIsolatedFork?: (id: string) => void;
   readonly resumeFrom?: string;
   readonly providerId: string;
   readonly sessionId: string;
@@ -1068,7 +1074,7 @@ async function createAgyPersistentSession(params: {
   let initClosing = false;
 
   // An initially empty catalog can acquire tools without replacing the ACP session.
-  const bridge = new BridgeToolServer(params.tools ?? [], {
+  const bridge = params.claimIsolatedFork ? undefined : new BridgeToolServer(params.tools ?? [], {
     mode: 'deferred',
     dynamicTools: true,
     onClientDisconnect: (callId) => session?.markBridgeClientDisconnected(callId),
@@ -1226,8 +1232,9 @@ async function createAgyPersistentSession(params: {
       throw new Error('agy acp 未返回独立的 sessionId。');
     }
 
+    params.claimIsolatedFork?.(acpSessionId);
     const applied = await Promise.race([
-      applyAgyModelAndEffort(rpc, sessionRes, acpSessionId, params.model, params.reasoningEffort),
+      applyAgyModelAndEffort(rpc, sessionRes, acpSessionId, params.model, params.reasoningEffort, !!params.claimIsolatedFork),
       earlyExit,
       abortPromise,
     ]);
@@ -1468,7 +1475,7 @@ async function runTurnOnPersistentSession(
       turnSettled = true;
       hitStopSequence = true;
       session.abortInFlight('Stop sequence matched');
-      emitter.finishStop();
+      if (session.bridge) emitter.finishStop();
       resolveStopHit();
     },
     onPromptResolved: (result) => {
@@ -1544,7 +1551,9 @@ async function runTurnOnPersistentSession(
         builtPrompt,
         mode === 'cold' ? systemPrompt : undefined,
       );
-      if (catalog.notice) promptBlocks.push({ type: 'text', text: catalog.notice });
+      if (!session.bridge) {
+        promptBlocks.push({ type: 'text', text: '[DSH] Tools are disabled for this turn. Reply directly without tool calls.' });
+      } else if (catalog.notice) promptBlocks.push({ type: 'text', text: catalog.notice });
 
       const reason = agyInputError(promptBlocks);
       if (reason) {
@@ -1592,6 +1601,10 @@ async function runTurnOnPersistentSession(
           ? (asRecord(promptRes).stopReason as string)
           : 'end_turn';
       promptStopReason = stopReason;
+      if (!session.bridge && stopReason !== 'end_turn' && stopReason !== 'cancelled') {
+        emitter.finishError('TRANSPORT', `Antigravity isolated prompt stopped: ${stopReason}`);
+        return;
+      }
       if (stopReason === 'cancelled' || options.signal?.aborted) {
         aborted = true;
         emitter.finishAborted('Antigravity turn cancelled');
@@ -1599,7 +1612,7 @@ async function runTurnOnPersistentSession(
       }
       const flushed = stopFilter.flush();
       if (flushed) emitter.pushTextDelta(flushed);
-      emitter.finishStop();
+      if (session.bridge) emitter.finishStop();
     })();
     promptDoneRace.catch(() => {});
 
@@ -1736,10 +1749,21 @@ export async function runAgyStreamTurn(
       trace({ mode: 'isolated', reason: options.purpose === 'session-title' ? 'title' : 'auxiliary' });
     }
   };
+  const execution = options.execution;
+  if (execution?.mode === 'isolated') {
+    const source = typeof execution.sourceSessionId === 'string' && execution.sourceSessionId.trim();
+    const temporary = typeof options.sessionId === 'string' && options.sessionId.trim();
+    if (!sessionManager || !source || !temporary || source === temporary || options.tools?.length
+      || options.messages.at(-1)?.role !== 'user') {
+      emitter.finishError('INVALID_REQUEST', !sessionManager ? 'AGY session manager unavailable for isolated fork'
+        : 'Isolated AGY requires distinct sourceSessionId and sessionId, no tools and a final user task');
+      return;
+    }
+  }
   if (!sessionManager) return isolated();
 
   const command = resolveAgyCommand(binPath);
-  const { systemPrompt } = extractSystemAndMessages(options, {
+  const { systemPrompt, nonSystemMessages } = extractSystemAndMessages(options, {
     toolDirectiveMode: 'none',
   });
   const sessionSignature = computeStableHash({
@@ -1775,7 +1799,7 @@ export async function runAgyStreamTurn(
     oldScopes.set(scopeFor(signature), tools);
   };
   const index = sessionManager.agyPrefixes;
-  await index.ensureLoaded();
+  if (execution?.mode !== 'isolated') await index.ensureLoaded();
   let legacyLoaded = false;
   async function loadLegacy() {
     if (legacyLoaded) return;
@@ -1797,7 +1821,8 @@ export async function runAgyStreamTurn(
       }
     } catch { /* A missing or damaged migration file cannot authorize extra matches. */ }
   }
-  const open = (opts?: { forkFrom?: string; resumeFrom?: string }) => createAgyPersistentSession({
+  const open = (opts?: { forkFrom?: string; resumeFrom?: string; claimIsolatedFork?: (id: string) => void }) => createAgyPersistentSession({
+    claimIsolatedFork: opts?.claimIsolatedFork,
     ...(opts?.forkFrom ? { forkFrom: opts.forkFrom } : {}),
     ...(opts?.resumeFrom ? { resumeFrom: opts.resumeFrom } : {}),
     providerId: options.provider, sessionId: options.sessionId!.trim(),
@@ -1812,6 +1837,72 @@ export async function runAgyStreamTurn(
     let forkFailed = false;
 
     try {
+      if (execution?.mode === 'isolated') {
+        const sourceKey = CliSessionManager.makeSessionKey(options.provider, execution.sourceSessionId);
+        const fingerprints = computePrefixFingerprints(nonSystemMessages);
+        let ownedId: string | undefined;
+        let matchedMessages = 0;
+        try {
+          const child = await sessionManager.withAgyForkSource(sourceKey, options.signal, async () => {
+            await loadLegacy();
+            const scopes = [scope, ...oldScopes.keys()];
+            const tip = sessionManager.agyResumeStore.peek(sourceKey);
+            const checkpoints = index.peekSource(sourceKey);
+            const compatibleTip = tip && (tip.sessionSignature === sessionSignature || oldSignatures.has(tip.sessionSignature))
+              && (!tip.prefixScope || tip.prefixScope === scopeFor(tip.sessionSignature));
+            // A saved tip has stronger evidence than a checkpoint digest. Use the
+            // normal resume comparison, including trimmed assistant text and CRLF.
+            const plan = compatibleTip && tip.committedInputFingerprints.length && tip.lastAssistantOutput?.text.trim()
+              && !tip.lastAssistantOutput.toolCallIds.length ? planSessionContinuation({
+                existing: { ...tip, sessionSignature, awaitingToolCallIds: [], alive: true },
+                nextSignature: sessionSignature, nonSystemMessages,
+              }) : undefined;
+            let match: { count: number; nativeId: string } | undefined;
+            if (plan?.kind === 'continue' && tip) {
+              match = { count: nonSystemMessages.length - plan.deltaMessages.length, nativeId: tip.remoteSessionId };
+            } else {
+              if (!tip && !checkpoints.length) throw new Error('No unexpired AGY source checkpoint or completed tip for isolated fork');
+              const scoped = checkpoints.filter(hit => scopes.includes(hit.scope));
+              if (!compatibleTip && !scoped.length) throw new Error('AGY isolated source scope mismatch (system prompt, CLI or environment)');
+              match = scoped.sort((a, b) => b.count - a.count).find(hit =>
+                hit.count < fingerprints.length && hit.digest === computeStableHash(fingerprints.slice(0, hit.count))
+                && canCheckpoint(nonSystemMessages.slice(0, hit.count)));
+            }
+            if (!match) throw new Error('AGY isolated history has no matching complete assistant prefix');
+            matchedMessages = match.count;
+            const protectedIds = sessionManager.protectedAgyIds();
+            return open({ forkFrom: match.nativeId, claimIsolatedFork(id) {
+              if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{3,127}$/.test(id) || protectedIds.has(id) || sessionManager.protectedAgyIds().has(id)) {
+                throw new Error('AGY fork returned an unsafe or protected sessionId');
+              }
+              ownedId = id;
+            } });
+          });
+          try {
+            await runTurnOnPersistentSession({
+              session: child, mode: 'continue', deltaMessages: nonSystemMessages.slice(matchedMessages),
+              toolMessages: [], trailingMessages: [], systemPrompt: '',
+            }, options, timeoutMs, emitter, turnContext);
+          } finally {
+            await child.dispose();
+          }
+        } finally {
+          if (ownedId && !sessionManager.protectedAgyIds().has(ownedId)) {
+            try {
+              await execCliFile(command, ['conversations', 'clean', '--yes', ownedId], {
+                env: { ...process.env, ...envCheck.env }, timeout: 15_000,
+              });
+            } catch (err) {
+              const reason = `AGY isolated fork cleanup failed: ${err instanceof Error ? err.message : String(err)}`;
+              if (emitter.hasEnded) turnContext?.logSession?.(reason);
+              else emitter.finishError('TRANSPORT', reason);
+            }
+          }
+        }
+        if (!emitter.hasEnded) emitter.finishStop();
+        trace({ mode: 'isolated-fork', matchedMessages });
+        return;
+      }
       await sessionManager.runWithSession<AgyPersistentSession>({
         kind: 'agy',
         options,
@@ -2321,6 +2412,7 @@ async function applyAgyModelAndEffort(
   sessionId: string,
   model?: string,
   effort?: string,
+  strict = false,
 ): Promise<AppliedAgyConfigResult> {
   const plan = planAgyModelSelection(sessionRes, model, effort);
   let latestSessionRes: Record<string, unknown> = { ...sessionRes };
@@ -2354,7 +2446,8 @@ async function applyAgyModelAndEffort(
         latestConfigOptions = asRecord(res).configOptions;
         latestSessionRes = { ...latestSessionRes, configOptions: latestConfigOptions };
       }
-    } catch {
+    } catch (err) {
+      if (strict) throw err;
       throw new Error('Antigravity rejected the requested model');
     }
   } else if (resolvedBaseModel && resolvedBaseModel === initialModelConfig?.currentValue) {
@@ -2382,7 +2475,8 @@ async function applyAgyModelAndEffort(
           latestConfigOptions = asRecord(res).configOptions;
           latestSessionRes = { ...latestSessionRes, configOptions: latestConfigOptions };
         }
-      } catch {
+      } catch (err) {
+        if (strict) throw err;
         // keep session default if set_config_option fails
       }
     }
@@ -2403,7 +2497,8 @@ async function applyAgyModelAndEffort(
       } else {
         latestSessionRes = { ...latestSessionRes, model: plan.legacySetModelId };
       }
-    } catch {
+    } catch (err) {
+      if (strict) throw err;
       throw new Error('Antigravity rejected the requested model');
     }
   }

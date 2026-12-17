@@ -193,6 +193,7 @@ export interface GenerateOptions {
   signal?: AbortSignal;
   sessionId?: string;
   purpose?: string;
+  execution?: { readonly mode: 'isolated'; readonly sourceSessionId: string };
 }
 
 export interface TokenUsage {

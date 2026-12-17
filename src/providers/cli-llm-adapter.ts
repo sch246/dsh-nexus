@@ -521,8 +521,9 @@ export class CliProviderRegistry {
       emitter.finishError('NO_ADAPTER', `CLI provider ${kind} is currently disabled`);
       return;
     }
-    const probe = await this.ensureProbed(kind);
-    if (!probe.installed) {
+    // Live AGY discovery can create a session/new. Isolation must go directly to fork.
+    const probe = options.execution?.mode === 'isolated' ? undefined : await this.ensureProbed(kind);
+    if (probe && !probe.installed) {
       emitter.finishError(
         'NO_ADAPTER',
         probe.error || `Local CLI for ${kind} is not installed or unavailable`,

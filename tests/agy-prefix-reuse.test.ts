@@ -37,6 +37,7 @@ interface MockEvent {
   prompt?: string;
   model?: string;
   effort?: string;
+  servers?: number;
 }
 
 async function readEvents(logFile: string): Promise<MockEvent[]> {
@@ -51,10 +52,17 @@ async function readEvents(logFile: string): Promise<MockEvent[]> {
 async function createMockAgyPrefixScript(dir: string, logFile: string): Promise<string> {
   const fullPath = join(dir, 'mock-agy-prefix.mjs');
   const script = `#!/usr/bin/env node
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
 const logFile = ${JSON.stringify(logFile)};
+const behavior = existsSync(logFile + '.behavior') ? readFileSync(logFile + '.behavior', 'utf8') : '';
+if (process.argv[2] === 'conversations') {
+  logEvent({ event: 'clean', value: process.argv.slice(3).join(' ') });
+  if (behavior === 'clean-failure') { console.error('native clean failed'); process.exit(1); }
+  process.exit(0);
+}
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 
 let sessionCounter = 0;
@@ -141,13 +149,22 @@ rl.on('line', async (line) => {
 
   if (msg.method === 'session/fork') {
     const isSnapshot = msg.params?.sessionId === currentSessionId;
-    const nextId = 'fork_' + process.pid + '_' + (++sessionCounter);
+    if (behavior === 'fork-failure') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -1, message: 'native fork refused' } });
+      return;
+    }
+    const nextId = behavior === 'alias' ? msg.params.sessionId : behavior.startsWith('id=') ? behavior.slice(3) : 'fork_' + process.pid + '_' + (++sessionCounter);
     const srv = (msg.params?.mcpServers || [])[0];
     if (srv) {
       bridgeUrl = srv.url;
       bridgeToken = (srv.headers?.[0]?.value || '').replace(/^Bearer\\s+/i, '');
     }
-    logEvent({ event: isSnapshot ? 'snapshot' : 'fork', sessionId: msg.params?.sessionId, value: nextId });
+    if (!srv && !isSnapshot) {
+      const hook = JSON.parse(readFileSync(process.env.AGY_HOOKS_FILE, 'utf8')).hooks.PreToolUse[0].hooks[0];
+      const decision = JSON.parse(execFileSync(hook.command, { shell: true, input: JSON.stringify({ tool_name: 'mcp__dsh_bridge__bash' }) }));
+      if (decision.decision !== 'block') throw new Error('Bridge hook was not disabled');
+    }
+    logEvent({ event: isSnapshot ? 'snapshot' : 'fork', sessionId: msg.params?.sessionId, value: nextId, servers: msg.params.mcpServers.length });
     if (!isSnapshot) currentSessionId = nextId;
     send({
       jsonrpc: '2.0',
@@ -174,6 +191,10 @@ rl.on('line', async (line) => {
   }
 
   if (msg.method === 'session/set_config_option') {
+    if (behavior === 'config-failure') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -1, message: 'native model refused' } });
+      return;
+    }
     if (msg.params?.configId === 'model') activeModel = msg.params.value;
     if (msg.params?.configId === 'thought_level') activeEffort = msg.params.value;
     send({
@@ -223,6 +244,16 @@ rl.on('line', async (line) => {
       return;
     }
 
+    if (behavior === 'tool') {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: currentSessionId, update: { sessionUpdate: 'tool_call' } } });
+      return;
+    }
+    if (behavior === 'hold') {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: currentSessionId, update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'still working' },
+      } } });
+      return;
+    }
     const reply = 'reply:' + activeModel + '/' + activeEffort + ':' + promptText.slice(0, 24);
     send({
       jsonrpc: '2.0',
@@ -951,4 +982,100 @@ test('v1 recovery verifies the original system and appends only changed tool def
     await manager.disposeAll();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('isolated AGY forks only the specified source, leaves indexes untouched and cleans only its child', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-isolated-'));
+  const log = join(dir, 'events');
+  const script = await createMockAgyPrefixScript(dir, log);
+  const resume = join(dir, 'resume.json');
+  const prefixes = join(dir, 'prefixes.json');
+  const manager = new CliSessionManager({ agyResumeStorePath: resume, agyPrefixStorePath: prefixes });
+  t.after(async () => {
+    await manager.disposeAll();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const base = { provider: 'agy-cli', model: 'gemini-3-flash', sessionId: 'main', system: 'original-system' };
+  const user = (content: string): RequestMessage => ({ role: 'user', content });
+  const history = [user('first-secret')];
+  const turn = async (opts: import('../src/providers/dsh-llm-types.js').GenerateOptions) => {
+    const out = new StreamChunkChannel();
+    await runAgyStreamTurn(opts, script, '', 5000, out, { sessionManager: manager });
+    return drainChannel(out);
+  };
+  const first = collectText(await turn({ ...base, messages: history }));
+  assert.ok(first);
+  history.push({ role: 'assistant', content: first });
+  const main = (await readEvents(log)).find(e => e.event === 'session/new')!.sessionId;
+  let seq = 0;
+  const isolated = () => ({ ...base, sessionId: `once-${seq++}`, tools: [], messages: [...history, user('task-only')],
+    execution: { mode: 'isolated' as const, sourceSessionId: 'main' } });
+  const indexes = async () => {
+    await Promise.all([manager.agyResumeStore.flush(), manager.agyPrefixes.flush()]);
+    return Promise.all([resume, prefixes].map(file => readFile(file, 'utf8').catch(() => undefined)));
+  };
+  const before = await indexes();
+  assert.match(collectText(await turn(isolated())), /task-only/);
+  const events = await readEvents(log);
+  const [fork, prompt, clean] = events.slice(-3);
+  assert.equal(fork.event, 'fork');
+  assert.equal(fork.sessionId, main);
+  assert.equal(fork.servers, 0);
+  assert.equal(prompt.sessionId, fork.value);
+  assert.doesNotMatch(prompt.prompt!, /first-secret|original-system|dsh_dispatch/);
+  assert.equal(clean.value, `clean --yes ${fork.value}`);
+  assert.deepEqual(await indexes(), before);
+  await writeFile(log + '.behavior', 'hold');
+  const abort = new AbortController();
+  const pending = new StreamChunkChannel();
+  const running = runAgyStreamTurn({ ...isolated(), signal: abort.signal }, script, '', 5000, pending, { sessionManager: manager });
+  const stream = pending[Symbol.asyncIterator]();
+  assert.equal((await stream.next()).value.type, 'block-start');
+  const heldId = (await readEvents(log)).at(-1)?.sessionId;
+  await writeFile(log + '.behavior', '');
+  const second = await turn({ ...base, messages: [...history, user('next-main')] });
+  assert.equal(pending.hasEnded, false, 'source turn must not wait for isolated prompt');
+  assert.ok(collectText(second));
+  const continued = await readEvents(log);
+  assert.equal(continued.at(-1)?.sessionId, main);
+  abort.abort();
+  await running;
+  assert.equal(pending.getEmittedSummary().finishKind, 'aborted');
+  assert.equal((await readEvents(log)).at(-1)?.value, `clean --yes ${heldId}`);
+  const snapshot = continued.find(e => e.event === 'snapshot')!.value;
+  const saved = await indexes();
+  assert.ok(collectText(await turn({ ...isolated(), messages: [...history, user('new suffix'), user('task-only')] })));
+  const branch = (await readEvents(log)).slice(-3);
+  assert.equal(branch[0].sessionId, snapshot);
+  assert.match(branch[1].prompt!, /new suffix/);
+  assert.doesNotMatch(branch[1].prompt!, /first-secret/);
+  const count = (await readEvents(log)).length;
+  for (const bad of [
+    { ...isolated(), sessionId: 'main' }, { ...isolated(), system: 'changed' },
+    { ...isolated(), execution: { mode: 'isolated' as const, sourceSessionId: 'someone-else' } },
+    { ...isolated(), messages: history }, { ...isolated(), messages: [user('changed'), history[1], user('task')] },
+    { ...isolated(), tools: [{ name: 'bash', description: 'test', parameters: {} }] },
+  ]) {
+    const finish = (await turn(bad)).at(-1);
+    assert.ok(finish?.type === 'finish' && finish.reason.kind === 'error');
+  }
+  assert.equal((await readEvents(log)).length, count);
+  for (const [mode, reason, cleaned] of [
+    ['fork-failure', /native fork refused/, false], ['alias', /sessionId/, false],
+    [`id=${main}`, /protected/, false], ['id=--all', /unsafe/, false],
+    ['config-failure', /native model refused/, true], ['tool', /Tool call forbidden/, true],
+    ['clean-failure', /native clean failed/, true],
+  ] as const) {
+    await writeFile(log + '.behavior', mode);
+    const start = (await readEvents(log)).length;
+    const chunks = await turn({ ...isolated(), model: 'gemini-3-pro' });
+    const finish = chunks.at(-1);
+    assert.ok(finish?.type === 'finish' && finish.reason.kind === 'error', mode);
+    assert.match(finish.reason.failure.message, reason);
+    const calls = (await readEvents(log)).slice(start);
+    assert.equal(calls.some(e => e.event === 'session/new' || e.event === 'session/resume'), false);
+    assert.deepEqual(calls.filter(e => e.event === 'clean').map(e => e.value), cleaned ? [`clean --yes ${calls[0].value}`] : []);
+    if (!cleaned) assert.equal(calls.some(e => e.event === 'session/prompt'), false);
+  }
+  assert.deepEqual(await indexes(), saved);
 });

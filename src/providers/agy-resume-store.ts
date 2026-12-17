@@ -74,6 +74,11 @@ export class AgyResumeStore {
     await this.loadPromise;
   }
 
+  peek(key: string): AgyResumableState | undefined {
+    const state = this.entries.get(key);
+    return state && state.updatedAt > this.now() - this.ttlMs ? state : undefined;
+  }
+
   async get(key: string): Promise<AgyResumableState | undefined> {
     await this.ensureLoaded();
     this.pruneInMemory();

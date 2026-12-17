@@ -76,7 +76,7 @@ export class AgyPrefixIndex {
     this.onReclaimCallback = handler;
   }
 
-  async ensureLoaded(): Promise<void> {
+  async ensureLoaded(readOnly = false): Promise<void> {
     if (this.loaded) return;
     if (!this.filePath) {
       this.loaded = true;
@@ -88,6 +88,7 @@ export class AgyPrefixIndex {
       });
     }
     await this.loadPromise;
+    if (!readOnly) this.prune();
   }
 
   async flush(): Promise<void> {
@@ -187,6 +188,12 @@ export class AgyPrefixIndex {
     this.enforceGlobalCap(key, removed);
     this.emitReclaim(removed);
     this.schedulePersist();
+  }
+
+  peekSource(key: string): readonly PrefixCheckpoint[] {
+    const cutoff = this.now() - this.ttlMs;
+    return [...this.entries.values()].filter(entry => entry.originSessionKey === key
+      && Math.max(entry.createdAt, entry.lastUsedAt) > cutoff);
   }
 
   matchAll(scope: string, fingerprints: readonly string[]): readonly PrefixCheckpoint[] {
@@ -417,11 +424,6 @@ export class AgyPrefixIndex {
         if (normalized) {
           this.entries.set(makeEntryKey(normalized.scope, normalized.digest), normalized);
         }
-      }
-      const removed = this.pruneInternal();
-      if (removed.length > 0) {
-        this.emitReclaim(removed);
-        this.schedulePersist();
       }
     } catch (err) {
       this.log.warn(`AGY 前缀索引格式无效 (${this.filePath})，已忽略: ${String(err)}`);

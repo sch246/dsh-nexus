@@ -1384,7 +1384,9 @@ export async function runClaudeStreamTurn(
 
   const command = resolveClaudeCommand(binPath);
   const initTimeoutMs = Math.min(15_000, Math.max(1_000, timeoutMs));
-  const sessionManager = turnContext?.sessionManager;
+  const isolated = options.execution?.mode === 'isolated';
+  if (isolated) options = { ...options, tools: [] };
+  const sessionManager = isolated ? undefined : turnContext?.sessionManager;
 
   const runEphemeral = async (): Promise<void> => {
     const extractedEphemeral = extractSystemAndMessages(options, {
