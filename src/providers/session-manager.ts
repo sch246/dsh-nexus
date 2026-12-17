@@ -551,12 +551,12 @@ export class CliSessionManager {
         }
       } else {
         const pending = existingEntry?.commitState.awaitingToolCallIds ?? [];
-        const canRebuildAfterHistoryRewriteTool =
+        const canRebuildWithCompletedToolResults =
           pending.length > 0
           && plan.kind === 'rebuild'
-          && plan.reason === 'history_rewritten'
+          && (plan.reason === 'history_rewritten' || plan.reason === 'signature_changed')
           && tailContainsAllToolResults(nonSystemMessages, pending);
-        if (pending.length > 0 && params.recoverPrefix && !canRebuildAfterHistoryRewriteTool) {
+        if (pending.length > 0 && params.recoverPrefix && !canRebuildWithCompletedToolResults) {
           throw createLlmFailureError('TRANSPORT', 'Cannot branch while a tool batch awaits its original results');
         }
         if (existingEntry) {

@@ -676,3 +676,191 @@ test('switching branches preserves displaced branch tip in agyPrefixes for zero-
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('signature change (e.g. live tool removal) while awaiting tool results rebuilds safely once results arrive, while missing results still fail closed', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-sig-change-tool-'));
+  const logFile = join(dir, 'events.jsonl');
+  const script = await createMockAgyPrefixScript(dir, logFile);
+  const initialTools: ToolSchema[] = [
+    {
+      name: 'context_fold',
+      description: 'Fold history range into a summary',
+      parameters: { type: 'object', properties: { start: { type: 'string' }, end: { type: 'string' } } },
+    },
+    {
+      name: 'removable_tool',
+      description: 'Tool removed via live plugin reload mid-turn',
+      parameters: { type: 'object', properties: {} },
+    },
+  ];
+  const updatedTools: ToolSchema[] = [initialTools[0]];
+  const manager = new CliSessionManager();
+  try {
+    // Turn 1: establish live session with initial toolset
+    const ch1 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-sig-tool',
+        tools: initialTools,
+        messages: [{ role: 'user', content: 'turn 1 before tool removal' }],
+      },
+      script,
+      '',
+      10_000,
+      ch1,
+      { sessionManager: manager },
+    );
+    const r1 = collectText(await drainChannel(ch1));
+
+    // Turn 2: trigger a tool call -> session now awaits original tool result under initialTools signature
+    const ch2 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-sig-tool',
+        tools: initialTools,
+        messages: [
+          { role: 'user', content: 'turn 1 before tool removal' },
+          { role: 'assistant', content: r1 },
+          { role: 'user', content: '[CALL_FOLD_TOOL]' },
+        ],
+      },
+      script,
+      '',
+      10_000,
+      ch2,
+      { sessionManager: manager },
+    );
+    const chunks2 = await drainChannel(ch2);
+    assert.deepEqual(chunks2.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
+    const toolCallChunk = chunks2.find(
+      (c): c is Extract<StreamChunk, { type: 'block-end' }> => c.type === 'block-end' && c.block.type === 'tool-call',
+    );
+    assert.ok(toolCallChunk && toolCallChunk.block.type === 'tool-call');
+    const callId = toolCallChunk.block.id;
+
+    // 2A. Signature changes without supplying pending tool result MUST still fail closed
+    const chMissing = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-sig-tool',
+        tools: updatedTools,
+        messages: [
+          { role: 'user', content: 'turn 1 before tool removal' },
+          { role: 'assistant', content: r1 },
+          { role: 'user', content: 'branch after toolset changed without tool result' },
+        ],
+      },
+      script,
+      '',
+      10_000,
+      chMissing,
+      { sessionManager: manager },
+    );
+    const missingFinish = (await drainChannel(chMissing)).at(-1);
+    assert.ok(missingFinish?.type === 'finish' && missingFinish.reason.kind === 'error');
+    assert.match(missingFinish.reason.failure.message, /Cannot branch while a tool batch awaits its original results/);
+
+    // 2B. Host supplies the completed tool result plus trailing notice under updatedTools ->
+    //     must safely dispose old suspended session and rebuild under the new signature
+    const traces: Record<string, unknown>[] = [];
+    const ch3 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-sig-tool',
+        tools: updatedTools,
+        messages: [
+          { role: 'user', content: 'turn 1 before tool removal' },
+          { role: 'assistant', content: r1 },
+          { role: 'user', content: '[CALL_FOLD_TOOL]' },
+          {
+            role: 'assistant',
+            content: [{ type: 'tool-call', id: callId, name: 'context_fold', arguments: '{"start":"c1","end":"c4"}' }],
+          },
+          {
+            role: 'tool',
+            toolCallId: callId,
+            content: 'Compressed group c1..c4; tool finished right before plugin reload.',
+          },
+          {
+            role: 'user',
+            content: 'background job finished: removable_tool unloaded',
+          },
+        ],
+      },
+      script,
+      '',
+      10_000,
+      ch3,
+      {
+        sessionManager: manager,
+        logSession: (line) => traces.push(JSON.parse(line)),
+      },
+    );
+    const chunks3 = await drainChannel(ch3);
+    assert.deepEqual(chunks3.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+    const r3 = collectText(chunks3);
+    assert.equal(traces.at(-1)?.mode, 'cold');
+    assert.equal(traces.at(-1)?.reason, 'signature_changed');
+    const eventsAfterRebuild = await readEvents(logFile);
+    const promptsAfterRebuild = eventsAfterRebuild.filter((e) => e.event === 'session/prompt');
+    const rebuiltPrompt = promptsAfterRebuild.at(-1);
+    assert.ok(rebuiltPrompt?.prompt);
+    assert.match(rebuiltPrompt.prompt, /background job finished: removable_tool unloaded/);
+    assert.notEqual(rebuiltPrompt.pid, promptsAfterRebuild[0]?.pid);
+
+    // 2C. Subsequent turn under updatedTools reuses the newly rebuilt hot session cleanly
+    const ch4 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        sessionId: 'sess-sig-tool',
+        tools: updatedTools,
+        messages: [
+          { role: 'user', content: 'turn 1 before tool removal' },
+          { role: 'assistant', content: r1 },
+          { role: 'user', content: '[CALL_FOLD_TOOL]' },
+          {
+            role: 'assistant',
+            content: [{ type: 'tool-call', id: callId, name: 'context_fold', arguments: '{"start":"c1","end":"c4"}' }],
+          },
+          {
+            role: 'tool',
+            toolCallId: callId,
+            content: 'Compressed group c1..c4; tool finished right before plugin reload.',
+          },
+          {
+            role: 'user',
+            content: 'background job finished: removable_tool unloaded',
+          },
+          { role: 'assistant', content: r3 },
+          { role: 'user', content: 'follow-up after rebuild' },
+        ],
+      },
+      script,
+      '',
+      10_000,
+      ch4,
+      {
+        sessionManager: manager,
+        logSession: (line) => traces.push(JSON.parse(line)),
+      },
+    );
+    const chunks4 = await drainChannel(ch4);
+    assert.deepEqual(chunks4.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+    assert.equal(traces.at(-1)?.mode, 'continue');
+    const eventsAfterFollowup = await readEvents(logFile);
+    assert.equal(eventsAfterFollowup.filter((e) => e.event === 'session/prompt').at(-1)?.pid, rebuiltPrompt.pid);
+  } finally {
+    await manager.disposeAll();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
