@@ -362,3 +362,76 @@ test('Host HTTP API serves GET /api/dsh-nexus/quota without blocking initialize/
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('CliProviderRegistry.dispatchTurn forwards onClaudeRateLimit to quotaService and disposeAsync clears observation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-test-claude-ratelimit-'));
+  try {
+    const store = new ConfigStore(join(dir, 'config.json'));
+    const fakeLlm = createFakeLlmRuntime();
+    const quotaService = new ProviderQuotaService();
+    const forwardedEvents: Record<string, unknown>[] = [];
+    const rateLimitPayload = {
+      type: 'rate_limit_event',
+      session_id: 'claude-sess-1',
+      rate_limit_info: {
+        rateLimitType: 'five_hour',
+        utilization: 0.25,
+        resetsAt: 1_800_000_000,
+      },
+    };
+
+    const registry = new CliProviderRegistry({
+      llm: fakeLlm.llm,
+      configStore: store,
+      quotaService,
+      onClaudeRateLimit: (event) => {
+        forwardedEvents.push(event);
+      },
+      drivers: {
+        probeCodex: async () => ({ installed: false, executable: 'codex', models: [] }),
+        probeClaude: async () => ({
+          installed: true,
+          version: 'claude 2.0',
+          executable: 'claude',
+          models: [{ id: 'sonnet', name: 'Claude Sonnet', isDefault: true }],
+        }),
+        probeAgy: async () => ({ installed: false, executable: 'agy', models: [] }),
+        runClaudeTurn: async (_options, _binPath, _timeoutMs, emitter, turnContext) => {
+          turnContext?.onClaudeRateLimit?.(rateLimitPayload);
+          emitter.pushTextDelta('OK');
+          emitter.finishStop();
+        },
+      },
+    });
+
+    await registry.initialize();
+
+    const initialQuota = await registry.getQuota('claude-cli');
+    assert.equal(initialQuota.providers[0]!.status, 'unavailable');
+
+    const claudeAdapter = fakeLlm.registered.get('claude-cli');
+    assert.ok(claudeAdapter);
+    const stream = claudeAdapter.stream({
+      provider: 'claude-cli',
+      model: 'sonnet',
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    for await (const _chunk of stream) {
+      // drain
+    }
+
+    assert.equal(forwardedEvents.length, 1);
+    assert.deepEqual(forwardedEvents[0], rateLimitPayload);
+
+    const updatedQuota = await registry.getQuota('claude-cli');
+    assert.equal(updatedQuota.providers[0]!.status, 'ok');
+    assert.equal(updatedQuota.providers[0]!.groups[0]!.buckets[0]!.id, 'five_hour');
+    assert.equal(updatedQuota.providers[0]!.groups[0]!.buckets[0]!.remainingPercent, 75);
+
+    await registry.disposeAsync();
+    const afterDispose = await quotaService.getProviderQuota('claude');
+    assert.equal(afterDispose.status, 'unavailable');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

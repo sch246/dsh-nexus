@@ -33,12 +33,27 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
     return this.billedUsage;
   }
   private emittedToolCallCount = 0;
+  private emittedReasoningCount = 0;
   private readonly emittedTexts: string[] = [];
   private readonly emittedToolCalls: CapturedToolCall[] = [];
   private finishKind: FinishReason['kind'] | undefined;
 
   get hasEmittedToolCalls(): boolean {
     return this.emittedToolCallCount > 0;
+  }
+
+  get hasVisibleText(): boolean {
+    if (this.activeBlock?.blockType === 'text' && this.activeBlock.text.trim().length > 0) {
+      return true;
+    }
+    return this.emittedTexts.some((t) => t.trim().length > 0);
+  }
+
+  get hasEmittedReasoning(): boolean {
+    if (this.activeBlock?.blockType === 'reasoning' && this.activeBlock.text.length > 0) {
+      return true;
+    }
+    return this.emittedReasoningCount > 0;
   }
 
   get hasEnded(): boolean {
@@ -140,8 +155,13 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
   finishStop(): void {
     if (this.ended) return;
     this.closeActiveBlock();
-    if (this.emittedBlockCount === 0) {
-      this.finishError('EMPTY_RESPONSE', 'CLI model completed with no output content');
+    if (!this.hasVisibleText && this.emittedToolCallCount === 0) {
+      this.finishError(
+        'EMPTY_RESPONSE',
+        this.hasEmittedReasoning
+          ? 'CLI model completed after reasoning with no text output or tool calls'
+          : 'CLI model completed with no output content',
+      );
       return;
     }
     this.flushUsage();
@@ -202,6 +222,8 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
     this.activeBlock = undefined;
     if (blockType === 'text' && text.length > 0) {
       this.emittedTexts.push(text);
+    } else if (blockType === 'reasoning' && text.length > 0) {
+      this.emittedReasoningCount += 1;
     }
     const block: TextBlock | ReasoningBlock = { type: blockType, text };
     this.enqueue({ type: 'block-end', index, block });

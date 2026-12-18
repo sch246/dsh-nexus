@@ -533,15 +533,20 @@ export class CliProviderRegistry {
 
     const timeoutMs = configSnapshot.requestTimeoutMs;
     const attachments = this.options.getAttachments?.();
+    const onClaudeRateLimit = (event: Record<string, unknown>): void => {
+      try {
+        this.quotaService.recordClaudeRateLimitObservation(event as ClaudeRateLimitObservation);
+      } catch (err) {
+        this.log.warn(`记录 Claude 限流观测失败: ${String(err)}`);
+      }
+      this.options.onClaudeRateLimit?.(event);
+    };
     const turnContext: DriverTurnContext = {
       sessionManager: this.sessionManager,
       logSession: (message) => this.options.log?.info?.(message),
       logWarn: (message) => this.log.warn(message),
       ...(attachments ? { attachments } : {}),
-      onClaudeRateLimit: (event) => {
-        this.quotaService.recordClaudeRateLimitObservation(event);
-        this.options.onClaudeRateLimit?.(event);
-      },
+      onClaudeRateLimit,
     };
     if (kind === 'codex') {
       await this.drivers.runCodexTurn(
@@ -666,6 +671,8 @@ export class CliProviderRegistry {
   async disposeAsync(): Promise<void> {
     if (!this.disposed) {
       this.disposed = true;
+      this.quotaService.clearCache();
+      this.quotaService.clearClaudeObservation();
       const reg = this.registration;
       this.registration = undefined;
       this.registeredProviders = [];
