@@ -47,9 +47,16 @@ import { readToolDigests, type ToolDigests } from './agy-resume-store.js';
 import { canCheckpoint } from './agy-prefix.js';
 import {
   parseToolResultMessage,
-  toMcpToolResultPayload,
   type ParsedToolResultMessage,
 } from './tool-result-format.js';
+import {
+  agyInputError,
+  buildOffloadedMcpToolResult,
+  findFileReadTool,
+  formatAgyOffloadNotice,
+  offloadAgyPromptIfNeeded,
+  type OffloadFileRecord,
+} from './agy-offload.js';
 
 export const DEFAULT_AGY_CONTEXT_WINDOW = 1_048_576;
 
@@ -1272,22 +1279,6 @@ async function createAgyPersistentSession(params: {
   }
 }
 
-// AGY transcripts have shown truncation after 192,000 UTF-8 bytes. This is a
-// conservative per-input guard, independent of the model's token window.
-const AGY_TEXT_LIMIT_BYTES = 192_000;
-
-function agyInputError(blocks: readonly AgyAcpPromptBlock[]): string | undefined {
-  let bytes = 0;
-  let textBlocks = 0;
-  for (const block of blocks) {
-    if (block.type !== 'text') continue;
-    if (textBlocks++ > 0) bytes += 1; // Reserve a newline between text blocks.
-    bytes += Buffer.byteLength(block.text, 'utf8');
-  }
-  if (bytes <= AGY_TEXT_LIMIT_BYTES) return;
-  return `AGY 本次输入的文本共 ${bytes} 字节，超过 ${AGY_TEXT_LIMIT_BYTES} 字节的安全上限。为避免末尾指令被截断，已停止发送。请缩短输入或工具输出、手动压缩历史，或切换到其他提供方后重试。`;
-}
-
 function buildAgyPromptBlocks(
   built: BuiltMultimodalTurnInput,
   systemPrompt?: string,
@@ -1342,6 +1333,7 @@ async function runTurnOnPersistentSession(
   }
 
   const catalog = session.prepareCatalog(options.tools ?? [], mode === 'cold');
+  const readTool = session.bridge ? findFileReadTool(options.tools) : undefined;
   let resolvedToolPayloads: Array<{ callId: string; payload: McpToolCallResultPayload }> | undefined;
   if (mode === 'tool-resume') {
     const parsedTools = toolMessages.map((msg) => parseToolResultMessage(msg));
@@ -1361,7 +1353,7 @@ async function runTurnOnPersistentSession(
               signal: options.signal,
             })
           : [];
-      if (catalog.notice) trailingParts.push({ type: 'text', text: catalog.notice });
+      const toolOffloadedFiles: OffloadFileRecord[] = [];
       for (let i = 0; i < parsedTools.length; i += 1) {
         const parsed = parsedTools[i];
         const images =
@@ -1372,10 +1364,26 @@ async function runTurnOnPersistentSession(
               })
             : [];
         const isLast = i === parsedTools.length - 1;
+        const { payload, offloadedFiles } = await buildOffloadedMcpToolResult({
+          parsed,
+          images,
+          trailingParts: isLast ? trailingParts : [],
+          catalogNotice: isLast ? catalog.notice : undefined,
+          readTool,
+        });
+        if (offloadedFiles.length > 0) {
+          toolOffloadedFiles.push(...offloadedFiles);
+        }
         resolvedToolPayloads.push({
           callId: parsed.callId.trim(),
-          payload: toMcpToolResultPayload(parsed, images, isLast ? trailingParts : []),
+          payload,
         });
+      }
+      if (toolOffloadedFiles.length > 0) {
+        const notice = formatAgyOffloadNotice(toolOffloadedFiles);
+        if (notice) {
+          emitter.pushReasoningDelta(`${notice}\n\n`);
+        }
       }
     } catch (err) {
       if (options.signal?.aborted) {
@@ -1548,7 +1556,7 @@ async function runTurnOnPersistentSession(
         session.bridge?.cancelActiveBatch('Antigravity turn cancelled before prompt start');
         return { keepSession: false };
       }
-      const promptBlocks = buildAgyPromptBlocks(
+      let promptBlocks = buildAgyPromptBlocks(
         builtPrompt,
         mode === 'cold' ? systemPrompt : undefined,
       );
@@ -1556,11 +1564,35 @@ async function runTurnOnPersistentSession(
         promptBlocks.push({ type: 'text', text: '[DSH] Tools are disabled for this turn. Reply directly without tool calls.' });
       } else if (catalog.notice) promptBlocks.push({ type: 'text', text: catalog.notice });
 
+      let promptOffloadedFiles: readonly OffloadFileRecord[] = [];
+      if (readTool) {
+        const offloaded = await offloadAgyPromptIfNeeded({
+          blocks: promptBlocks,
+          mode,
+          deltaMessages,
+          systemPrompt: mode === 'cold' ? systemPrompt : undefined,
+          catalogNotice: catalog.notice,
+          readTool,
+          imageLoadOptions: {
+            attachments: turnContext?.attachments,
+            signal: options.signal,
+          },
+        });
+        promptBlocks = offloaded.blocks;
+        promptOffloadedFiles = offloaded.offloadedFiles;
+      }
+
       const reason = agyInputError(promptBlocks);
       if (reason) {
         session.bridge?.cancelActiveBatch(reason);
         emitter.finishError('INVALID_REQUEST', reason);
         return { keepSession: mode === 'continue', preserveCommit: true };
+      }
+      if (promptOffloadedFiles.length > 0) {
+        const notice = formatAgyOffloadNotice(promptOffloadedFiles);
+        if (notice) {
+          emitter.pushReasoningDelta(`${notice}\n\n`);
+        }
       }
       catalog.commit();
       session.startPrompt(promptBlocks, timeoutMs);
@@ -2313,11 +2345,34 @@ async function runAgyEphemeralTurn(
     if (options.signal?.aborted || emitter.hasEnded) {
       return;
     }
-    const promptBlocks = buildAgyPromptBlocks(builtPrompt, systemPrompt);
+    let promptBlocks = buildAgyPromptBlocks(builtPrompt, systemPrompt);
+    const readTool = bridge ? findFileReadTool(options.tools) : undefined;
+    let fallbackOffloadedFiles: readonly OffloadFileRecord[] = [];
+    if (readTool) {
+      const offloaded = await offloadAgyPromptIfNeeded({
+        blocks: promptBlocks,
+        mode: 'cold',
+        deltaMessages: nonSystemMessages,
+        systemPrompt,
+        readTool,
+        imageLoadOptions: {
+          attachments: turnContext?.attachments,
+          signal: options.signal,
+        },
+      });
+      promptBlocks = offloaded.blocks;
+      fallbackOffloadedFiles = offloaded.offloadedFiles;
+    }
     const reason = agyInputError(promptBlocks);
     if (reason) {
       emitter.finishError('INVALID_REQUEST', reason);
       return;
+    }
+    if (fallbackOffloadedFiles.length > 0) {
+      const notice = formatAgyOffloadNotice(fallbackOffloadedFiles);
+      if (notice) {
+        emitter.pushReasoningDelta(`${notice}\n\n`);
+      }
     }
 
     const abortRace = new Promise<void>((resolveAbort) => {
