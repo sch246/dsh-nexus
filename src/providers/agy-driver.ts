@@ -53,10 +53,46 @@ import {
   agyInputError,
   buildOffloadedMcpToolResult,
   findFileReadTool,
-  formatAgyOffloadNotice,
   offloadAgyPromptIfNeeded,
   type OffloadFileRecord,
 } from './agy-offload.js';
+
+export class AgyModelRejectedError extends Error {
+  constructor(
+    readonly requestedModel: string,
+    readonly detail: string,
+    cause?: unknown,
+  ) {
+    super(
+      detail
+        ? `Antigravity rejected the requested model (${requestedModel}): ${detail}`
+        : `Antigravity rejected the requested model (${requestedModel})`,
+      cause !== undefined ? { cause } : undefined,
+    );
+    this.name = 'AgyModelRejectedError';
+  }
+}
+
+function logAgyWarn(turnContext: DriverTurnContext | undefined, payload: Record<string, unknown>): void {
+  const line = JSON.stringify(payload);
+  try {
+    if (turnContext?.logWarn) {
+      turnContext.logWarn(line);
+    } else {
+      turnContext?.logSession?.(line);
+    }
+  } catch {
+    // diagnostics must not affect the turn
+  }
+}
+
+function logAgyInfo(turnContext: DriverTurnContext | undefined, payload: Record<string, unknown>): void {
+  try {
+    turnContext?.logSession?.(JSON.stringify(payload));
+  } catch {
+    // diagnostics must not affect the turn
+  }
+}
 
 export const DEFAULT_AGY_CONTEXT_WINDOW = 1_048_576;
 
@@ -874,6 +910,7 @@ export class AgyPersistentSession implements ManagedCliSession {
     desiredModel?: string,
     desiredEffort?: string,
     signal?: AbortSignal,
+    onWarn?: (message: string) => void,
   ): Promise<boolean> {
     if (!this.isAlive() || signal?.aborted) {
       return false;
@@ -1022,7 +1059,16 @@ export class AgyPersistentSession implements ManagedCliSession {
       }
 
       return true;
-    } catch {
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      onWarn?.(JSON.stringify({
+        event: 'agy.hot_switch_failed',
+        requestedModel: desiredModel,
+        requestedEffort: desiredEffort,
+        currentModel: this.currentModel,
+        currentEffort: this.currentEffort,
+        error: detail,
+      }));
       return false;
     }
   }
@@ -1070,6 +1116,7 @@ async function createAgyPersistentSession(params: {
   readonly tools?: readonly ToolSchema[];
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
+  readonly onWarn?: (message: string) => void;
 }): Promise<AgyPersistentSession> {
 
   const stderrTail = new TailRingBuffer(40);
@@ -1241,7 +1288,15 @@ async function createAgyPersistentSession(params: {
 
     params.claimIsolatedFork?.(acpSessionId);
     const applied = await Promise.race([
-      applyAgyModelAndEffort(rpc, sessionRes, acpSessionId, params.model, params.reasoningEffort, !!params.claimIsolatedFork),
+      applyAgyModelAndEffort(
+        rpc,
+        sessionRes,
+        acpSessionId,
+        params.model,
+        params.reasoningEffort,
+        !!params.claimIsolatedFork,
+        params.onWarn,
+      ),
       earlyExit,
       abortPromise,
     ]);
@@ -1334,7 +1389,8 @@ async function runTurnOnPersistentSession(
 
   const catalog = session.prepareCatalog(options.tools ?? [], mode === 'cold');
   const readTool = session.bridge ? findFileReadTool(options.tools) : undefined;
-  let resolvedToolPayloads: Array<{ callId: string; payload: McpToolCallResultPayload }> | undefined;
+  const onWarn = turnContext?.logWarn ?? turnContext?.logSession;
+  let resolvedToolPayloads: Array<{ callId: string; payload: McpToolCallResultPayload; offloadError?: string }> | undefined;
   if (mode === 'tool-resume') {
     const parsedTools = toolMessages.map((msg) => parseToolResultMessage(msg));
     const check = session.validateToolResume(parsedTools);
@@ -1351,6 +1407,7 @@ async function runTurnOnPersistentSession(
               highlightUserUpdates: true,
               attachments: turnContext?.attachments,
               signal: options.signal,
+              onWarn,
             })
           : [];
       const toolOffloadedFiles: OffloadFileRecord[] = [];
@@ -1361,29 +1418,40 @@ async function runTurnOnPersistentSession(
             ? await resolveImageSlots(parsed.images, {
                 attachments: turnContext?.attachments,
                 signal: options.signal,
+                onWarn,
               })
             : [];
         const isLast = i === parsedTools.length - 1;
-        const { payload, offloadedFiles } = await buildOffloadedMcpToolResult({
+        const { payload, offloadedFiles, error: offloadError } = await buildOffloadedMcpToolResult({
           parsed,
           images,
           trailingParts: isLast ? trailingParts : [],
           catalogNotice: isLast ? catalog.notice : undefined,
           readTool,
         });
+        if (offloadError) {
+          logAgyWarn(turnContext, {
+            event: 'agy.offload_failed',
+            phase: 'tool-resume',
+            callId: parsed.callId.trim(),
+            error: offloadError,
+          });
+        }
         if (offloadedFiles.length > 0) {
           toolOffloadedFiles.push(...offloadedFiles);
         }
         resolvedToolPayloads.push({
           callId: parsed.callId.trim(),
           payload,
+          ...(offloadError ? { offloadError } : {}),
         });
       }
       if (toolOffloadedFiles.length > 0) {
-        const notice = formatAgyOffloadNotice(toolOffloadedFiles);
-        if (notice) {
-          emitter.pushReasoningDelta(`${notice}\n\n`);
-        }
+        logAgyInfo(turnContext, {
+          event: 'agy.offloaded',
+          phase: 'tool-resume',
+          files: toolOffloadedFiles.map((f) => ({ path: f.path, kind: f.kind, bytes: f.bytes, lines: f.lines })),
+        });
       }
     } catch (err) {
       if (options.signal?.aborted) {
@@ -1404,13 +1472,14 @@ async function runTurnOnPersistentSession(
 
     // Check the whole batch before resolving any MCP call. The last payload
     // also contains follow-up messages that arrived during tool execution.
-    for (const { payload } of resolvedToolPayloads) {
+    for (const { payload, offloadError } of resolvedToolPayloads) {
       const reason = agyInputError(payload.content);
       if (reason) {
-        emitter.finishError('INVALID_REQUEST', reason);
+        const message = offloadError ? `自动转存临时文件失败（${offloadError}）；${reason}` : reason;
+        emitter.finishError('INVALID_REQUEST', message);
         return {
           keepSession: false,
-          failedToolBatch: { callIds: parsedTools.map((tool) => tool.callId), reason },
+          failedToolBatch: { callIds: parsedTools.map((tool) => tool.callId), reason: message },
         };
       }
     }
@@ -1551,6 +1620,7 @@ async function runTurnOnPersistentSession(
         isContinuation: mode === 'continue',
         attachments: turnContext?.attachments,
         signal: options.signal,
+        onWarn,
       });
       if (turnSettled || options.signal?.aborted || emitter.hasEnded) {
         session.bridge?.cancelActiveBatch('Antigravity turn cancelled before prompt start');
@@ -1565,6 +1635,7 @@ async function runTurnOnPersistentSession(
       } else if (catalog.notice) promptBlocks.push({ type: 'text', text: catalog.notice });
 
       let promptOffloadedFiles: readonly OffloadFileRecord[] = [];
+      let offloadError: string | undefined;
       if (readTool) {
         const offloaded = await offloadAgyPromptIfNeeded({
           blocks: promptBlocks,
@@ -1576,23 +1647,34 @@ async function runTurnOnPersistentSession(
           imageLoadOptions: {
             attachments: turnContext?.attachments,
             signal: options.signal,
+            onWarn,
           },
         });
         promptBlocks = offloaded.blocks;
         promptOffloadedFiles = offloaded.offloadedFiles;
+        offloadError = offloaded.error;
+        if (offloadError) {
+          logAgyWarn(turnContext, {
+            event: 'agy.offload_failed',
+            phase: mode,
+            error: offloadError,
+          });
+        }
       }
 
       const reason = agyInputError(promptBlocks);
       if (reason) {
-        session.bridge?.cancelActiveBatch(reason);
-        emitter.finishError('INVALID_REQUEST', reason);
+        const message = offloadError ? `自动转存临时文件失败（${offloadError}）；${reason}` : reason;
+        session.bridge?.cancelActiveBatch(message);
+        emitter.finishError('INVALID_REQUEST', message);
         return { keepSession: mode === 'continue', preserveCommit: true };
       }
       if (promptOffloadedFiles.length > 0) {
-        const notice = formatAgyOffloadNotice(promptOffloadedFiles);
-        if (notice) {
-          emitter.pushReasoningDelta(`${notice}\n\n`);
-        }
+        logAgyInfo(turnContext, {
+          event: 'agy.offloaded',
+          phase: mode,
+          files: promptOffloadedFiles.map((f) => ({ path: f.path, kind: f.kind, bytes: f.bytes, lines: f.lines })),
+        });
       }
       catalog.commit();
       session.startPrompt(promptBlocks, timeoutMs);
@@ -1854,6 +1936,7 @@ export async function runAgyStreamTurn(
       }
     } catch { /* A missing or damaged migration file cannot authorize extra matches. */ }
   }
+  const onWarn = turnContext?.logWarn ?? turnContext?.logSession;
   const open = (opts?: { forkFrom?: string; resumeFrom?: string; claimIsolatedFork?: (id: string) => void }) => createAgyPersistentSession({
     claimIsolatedFork: opts?.claimIsolatedFork,
     ...(opts?.forkFrom ? { forkFrom: opts.forkFrom } : {}),
@@ -1861,6 +1944,7 @@ export async function runAgyStreamTurn(
     providerId: options.provider, sessionId: options.sessionId!.trim(),
     sessionSignature, command, envOverride: envCheck.env, model: options.model,
     reasoningEffort: options.reasoningEffort, tools: options.tools, timeoutMs, signal: options.signal,
+    onWarn,
   });
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let needsRebuildRetry = false;
@@ -1981,7 +2065,7 @@ export async function runAgyStreamTurn(
             };
           } catch (err) {
             if (options.signal?.aborted) throw err;
-            if (err instanceof Error && err.message === 'Antigravity rejected the requested model') {
+            if (err instanceof AgyModelRejectedError) {
               throw err;
             }
             await sessionManager.agyResumeStore.delete(sessionKey);
@@ -2071,7 +2155,7 @@ export async function runAgyStreamTurn(
               return { session, count: candidate.count };
             } catch (err) {
               if (options.signal?.aborted) throw err;
-              if (err instanceof Error && err.message === 'Antigravity rejected the requested model') {
+              if (err instanceof AgyModelRejectedError) {
                 throw err;
               }
               if (candidate.source === 'prefix') {
@@ -2092,6 +2176,7 @@ export async function runAgyStreamTurn(
               options.model,
               options.reasoningEffort,
               options.signal,
+              onWarn,
             );
             if (!switched && attempt === 0 && !options.signal?.aborted && !emitter.hasEnded) {
               needsRebuildRetry = true;
@@ -2335,12 +2420,14 @@ async function runAgyEphemeralTurn(
     }
     acpSessionId = sessionId;
 
-    await applyAgyModelAndEffort(rpc, sessionRes, sessionId, options.model, options.reasoningEffort);
+    const onWarn = turnContext?.logWarn ?? turnContext?.logSession;
+    await applyAgyModelAndEffort(rpc, sessionRes, sessionId, options.model, options.reasoningEffort, false, onWarn);
 
     const builtPrompt = await buildMultimodalTurnInput(nonSystemMessages, {
       isContinuation: false,
       attachments: turnContext?.attachments,
       signal: options.signal,
+      onWarn,
     });
     if (options.signal?.aborted || emitter.hasEnded) {
       return;
@@ -2348,6 +2435,7 @@ async function runAgyEphemeralTurn(
     let promptBlocks = buildAgyPromptBlocks(builtPrompt, systemPrompt);
     const readTool = bridge ? findFileReadTool(options.tools) : undefined;
     let fallbackOffloadedFiles: readonly OffloadFileRecord[] = [];
+    let offloadError: string | undefined;
     if (readTool) {
       const offloaded = await offloadAgyPromptIfNeeded({
         blocks: promptBlocks,
@@ -2358,21 +2446,32 @@ async function runAgyEphemeralTurn(
         imageLoadOptions: {
           attachments: turnContext?.attachments,
           signal: options.signal,
+          onWarn,
         },
       });
       promptBlocks = offloaded.blocks;
       fallbackOffloadedFiles = offloaded.offloadedFiles;
+      offloadError = offloaded.error;
+      if (offloadError) {
+        logAgyWarn(turnContext, {
+          event: 'agy.offload_failed',
+          phase: 'ephemeral',
+          error: offloadError,
+        });
+      }
     }
     const reason = agyInputError(promptBlocks);
     if (reason) {
-      emitter.finishError('INVALID_REQUEST', reason);
+      const message = offloadError ? `自动转存临时文件失败（${offloadError}）；${reason}` : reason;
+      emitter.finishError('INVALID_REQUEST', message);
       return;
     }
     if (fallbackOffloadedFiles.length > 0) {
-      const notice = formatAgyOffloadNotice(fallbackOffloadedFiles);
-      if (notice) {
-        emitter.pushReasoningDelta(`${notice}\n\n`);
-      }
+      logAgyInfo(turnContext, {
+        event: 'agy.offloaded',
+        phase: 'ephemeral',
+        files: fallbackOffloadedFiles.map((f) => ({ path: f.path, kind: f.kind, bytes: f.bytes, lines: f.lines })),
+      });
     }
 
     const abortRace = new Promise<void>((resolveAbort) => {
@@ -2469,6 +2568,7 @@ async function applyAgyModelAndEffort(
   model?: string,
   effort?: string,
   strict = false,
+  onWarn?: (message: string) => void,
 ): Promise<AppliedAgyConfigResult> {
   const plan = planAgyModelSelection(sessionRes, model, effort);
   let latestSessionRes: Record<string, unknown> = { ...sessionRes };
@@ -2497,14 +2597,17 @@ async function applyAgyModelAndEffort(
       );
       appliedModel = plan.modelConfigStep.value;
       const selected = findAcpConfigOption(asRecord(res).configOptions, 'model')?.currentValue;
-      if (selected && selected !== appliedModel) throw new Error('Unexpected model');
+      if (selected && selected !== appliedModel) {
+        throw new Error(`Unexpected model selected: expected "${appliedModel}", got "${selected}"`);
+      }
       if (Array.isArray(asRecord(res).configOptions)) {
         latestConfigOptions = asRecord(res).configOptions;
         latestSessionRes = { ...latestSessionRes, configOptions: latestConfigOptions };
       }
     } catch (err) {
       if (strict) throw err;
-      throw new Error('Antigravity rejected the requested model');
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new AgyModelRejectedError(plan.modelConfigStep.value, detail, err);
     }
   } else if (resolvedBaseModel && resolvedBaseModel === initialModelConfig?.currentValue) {
     appliedModel = resolvedBaseModel;
@@ -2533,6 +2636,14 @@ async function applyAgyModelAndEffort(
         }
       } catch (err) {
         if (strict) throw err;
+        const detail = err instanceof Error ? err.message : String(err);
+        onWarn?.(JSON.stringify({
+          event: 'agy.thought_level_failed',
+          configId: thoughtConfigId,
+          requested: shouldApplyEffort,
+          fallback: appliedEffort,
+          error: detail,
+        }));
         // keep session default if set_config_option fails
       }
     }
@@ -2555,7 +2666,8 @@ async function applyAgyModelAndEffort(
       }
     } catch (err) {
       if (strict) throw err;
-      throw new Error('Antigravity rejected the requested model');
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new AgyModelRejectedError(plan.legacySetModelId, detail, err);
     }
   }
 

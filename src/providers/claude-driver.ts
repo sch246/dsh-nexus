@@ -300,6 +300,7 @@ export interface ClaudeToolResumeParams {
   readonly emitter: StreamChunkChannel;
   readonly attachments?: AttachmentStoreLike;
   readonly onClaudeRateLimit?: (event: Record<string, unknown>) => void;
+  readonly onWarn?: (message: string) => void;
 }
 
 export function computeClaudeSessionSignature(params: {
@@ -628,7 +629,7 @@ export class ClaudePersistentSession implements ManagedCliSession {
   }
 
   async resumeToolTurn(params: ClaudeToolResumeParams): Promise<SessionTurnOutcome> {
-    const { options, toolMessages, trailingMessages, timeoutMs, emitter, attachments, onClaudeRateLimit } = params;
+    const { options, toolMessages, trailingMessages, timeoutMs, emitter, attachments, onClaudeRateLimit, onWarn } = params;
     this.clearSuspendedAbortSignal();
 
     if (options.signal?.aborted) {
@@ -703,6 +704,7 @@ export class ClaudePersistentSession implements ManagedCliSession {
           ? await buildTrailingHostContextParts(trailingMessages, {
               attachments,
               signal: options.signal,
+              onWarn,
             })
           : [];
       for (let i = 0; i < parsedResults.length; i += 1) {
@@ -710,6 +712,7 @@ export class ClaudePersistentSession implements ManagedCliSession {
         const images = await resolveImageSlots(parsed.images, {
           attachments,
           signal: options.signal,
+          onWarn,
         });
         const isLast = i === parsedResults.length - 1;
         resolvedEntries.push({
@@ -1404,10 +1407,12 @@ export async function runClaudeStreamTurn(
       toolBridgeMode: 'handoff',
     });
     try {
+      const onWarn = turnContext?.logWarn ?? turnContext?.logSession;
       const built = await buildMultimodalTurnInput(extractedEphemeral.nonSystemMessages, {
         isContinuation: false,
         attachments: turnContext?.attachments,
         signal: options.signal,
+        onWarn,
       });
       await session.start(options.signal, initTimeoutMs);
       await session.executeTurn({
@@ -1468,6 +1473,7 @@ export async function runClaudeStreamTurn(
         return session;
       },
       runTurn: async ({ session, mode, deltaMessages, toolMessages, trailingMessages }) => {
+        const onWarn = turnContext?.logWarn ?? turnContext?.logSession;
         if (mode === 'tool-resume') {
           return session.resumeToolTurn({
             options,
@@ -1477,6 +1483,7 @@ export async function runClaudeStreamTurn(
             emitter,
             attachments: turnContext?.attachments,
             onClaudeRateLimit: turnContext?.onClaudeRateLimit,
+            onWarn,
           });
         }
         const isContinuation = mode !== 'cold';
@@ -1484,6 +1491,7 @@ export async function runClaudeStreamTurn(
           isContinuation,
           attachments: turnContext?.attachments,
           signal: options.signal,
+          onWarn,
         });
         return session.executeTurn({
           options,

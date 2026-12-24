@@ -34,7 +34,6 @@ import {
   parseToolResultMessage,
   toCodexDynamicToolResponse,
   type CodexDynamicToolResponse,
-  type ResolvedImageData,
 } from './tool-result-format.js';
 
 export const FALLBACK_CODEX_MODELS: readonly DiscoveredCliModel[] = [
@@ -354,6 +353,7 @@ export interface CodexResumeToolTurnParams {
   readonly attachments?: AttachmentStoreLike;
   readonly timeoutMs: number;
   readonly emitter: StreamChunkChannel;
+  readonly onWarn?: (message: string) => void;
 }
 
 export class CodexPersistentSession implements ManagedCliSession {
@@ -899,7 +899,7 @@ export class CodexPersistentSession implements ManagedCliSession {
   }
 
   async resumeToolTurn(params: CodexResumeToolTurnParams): Promise<SessionTurnOutcome> {
-    const { options, toolMessages, trailingMessages, attachments, timeoutMs, emitter } = params;
+    const { options, toolMessages, trailingMessages, attachments, timeoutMs, emitter, onWarn } = params;
     this.clearSuspendedAbortSignal();
     if (options.signal?.aborted) {
       this.awaitingToolResults = false;
@@ -936,6 +936,7 @@ export class CodexPersistentSession implements ManagedCliSession {
         trailingParts = await buildTrailingHostContextParts(trailingMessages, {
           attachments,
           signal: options.signal,
+          onWarn,
         });
       } catch (err) {
         this.awaitingToolResults = false;
@@ -973,11 +974,12 @@ export class CodexPersistentSession implements ManagedCliSession {
         return { keepSession: false };
       }
       seenCallIds.add(parsed.callId);
-      let resolvedImages: Array<ResolvedImageData | undefined>;
+      let resolvedImages: Awaited<ReturnType<typeof resolveImageSlots>>;
       try {
         resolvedImages = await resolveImageSlots(parsed.images, {
           attachments,
           signal: options.signal,
+          onWarn,
         });
       } catch (err) {
         this.awaitingToolResults = false;
@@ -1432,10 +1434,12 @@ async function runCodexEphemeralTurn(
   const extracted = extractSystemAndMessages(options, { includeToolBridgeDirective: true });
   let session: CodexPersistentSession | undefined;
   try {
+    const onWarn = turnContext?.logWarn ?? turnContext?.logSession;
     const built = await buildMultimodalTurnInput(extracted.nonSystemMessages, {
       isContinuation: false,
       attachments: turnContext?.attachments,
       signal: options.signal,
+      onWarn,
     });
     if (options.signal?.aborted) {
       emitter.finishAborted('Codex request aborted');
@@ -1540,6 +1544,7 @@ export async function runCodexStreamTurn(
           signal: options.signal,
         }),
       runTurn: async ({ session, mode, deltaMessages, toolMessages, trailingMessages }) => {
+        const onWarn = turnContext?.logWarn ?? turnContext?.logSession;
         if (mode === 'tool-resume') {
           return session.resumeToolTurn({
             options,
@@ -1548,12 +1553,14 @@ export async function runCodexStreamTurn(
             attachments: turnContext?.attachments,
             timeoutMs,
             emitter,
+            onWarn,
           });
         }
         const built = await buildMultimodalTurnInput(deltaMessages, {
           isContinuation: mode !== 'cold',
           attachments: turnContext?.attachments,
           signal: options.signal,
+          onWarn,
         });
         return session.runTurn({
           options,

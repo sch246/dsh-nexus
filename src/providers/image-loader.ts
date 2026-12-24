@@ -42,40 +42,71 @@ export interface LoadImageOptions {
   readonly attachments?: AttachmentStoreLike;
   readonly signal?: AbortSignal;
   readonly target?: ImageRequestTargetLike;
+  readonly onWarn?: (message: string) => void;
 }
 
-export async function loadImageBlock(
+interface LoadImageAttemptResult {
+  readonly image?: ResolvedImageData;
+  readonly reason?: string;
+}
+
+function describeImageRef(att: NonNullable<ImageBlock['attachment']>): string {
+  return att.filename || att.name || att.attachmentId || att.id || att.path || att.filePath || 'image';
+}
+
+async function loadImageBlockWithReason(
   block: ImageBlock,
   options: LoadImageOptions = {},
-): Promise<ResolvedImageData | undefined> {
+): Promise<LoadImageAttemptResult> {
   if (block.offloaded) {
-    return undefined;
+    return {};
   }
   const att = block.attachment;
   if (!att) {
-    return undefined;
+    return { reason: 'missing attachment metadata' };
   }
 
   options.signal?.throwIfAborted?.();
 
   const target = options.target ?? DEFAULT_IMAGE_REQUEST_TARGET;
   const maxBytes = resolveTargetMaxBytes(target);
+  const label = describeImageRef(att);
+  const warn = (reason: string) => {
+    options.onWarn?.(`Image "${label}" skipped: ${reason}`);
+  };
+  let lastReason: string | undefined;
 
   // 1. Prefer DSH AttachmentStore.readImageRequest (normalized size/bytes)
   if (options.attachments?.readImageRequest) {
     try {
       const loaded = await options.attachments.readImageRequest(att, target, options.signal);
-      if (loaded?.data && loaded.data.byteLength > 0 && loaded.data.byteLength <= maxBytes) {
-        const mediaType = normalizeImageMediaType(
-          loaded.mediaType ?? loaded.ref?.mediaType ?? att.mediaType ?? att.mimeType,
-        );
-        return {
-          base64: Buffer.from(loaded.data).toString('base64'),
-          mediaType,
-        };
+      if (loaded?.data) {
+        if (loaded.data.byteLength > maxBytes) {
+          const reason = `exceeded ${maxBytes} byte limit (${loaded.data.byteLength} bytes)`;
+          warn(reason);
+          // Do not fall through to unresized readImage or local file for the same oversized image.
+          return { reason };
+        }
+        if (loaded.data.byteLength > 0) {
+          const mediaType = normalizeImageMediaType(
+            loaded.mediaType ?? loaded.ref?.mediaType ?? att.mediaType ?? att.mimeType,
+          );
+          return {
+            image: {
+              base64: Buffer.from(loaded.data).toString('base64'),
+              mediaType,
+            },
+          };
+        }
+        lastReason = 'readImageRequest returned empty data';
+      } else {
+        lastReason = 'readImageRequest returned no data';
       }
     } catch (err) {
       if (options.signal?.aborted) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      lastReason = `readImageRequest failed: ${msg}`;
+      options.onWarn?.(`Image "${label}" readImageRequest failed: ${msg}`);
       // Fall through to readImage or local path fallback when available
     }
   }
@@ -84,17 +115,33 @@ export async function loadImageBlock(
   if (options.attachments?.readImage) {
     try {
       const loaded = await options.attachments.readImage(att, options.signal);
-      if (loaded?.data && loaded.data.byteLength > 0 && loaded.data.byteLength <= maxBytes) {
-        const mediaType = normalizeImageMediaType(
-          loaded.mediaType ?? loaded.ref?.mediaType ?? att.mediaType ?? att.mimeType,
-        );
-        return {
-          base64: Buffer.from(loaded.data).toString('base64'),
-          mediaType,
-        };
+      if (loaded?.data) {
+        if (loaded.data.byteLength > maxBytes) {
+          const reason = `exceeded ${maxBytes} byte limit (${loaded.data.byteLength} bytes)`;
+          warn(reason);
+          // Do not fall through to local file for the same oversized image.
+          return { reason };
+        }
+        if (loaded.data.byteLength > 0) {
+          const mediaType = normalizeImageMediaType(
+            loaded.mediaType ?? loaded.ref?.mediaType ?? att.mediaType ?? att.mimeType,
+          );
+          return {
+            image: {
+              base64: Buffer.from(loaded.data).toString('base64'),
+              mediaType,
+            },
+          };
+        }
+        lastReason = 'readImage returned empty data';
+      } else {
+        lastReason = 'readImage returned no data';
       }
     } catch (err) {
       if (options.signal?.aborted) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      lastReason = `readImage failed: ${msg}`;
+      options.onWarn?.(`Image "${label}" readImage failed: ${msg}`);
     }
   }
 
@@ -103,24 +150,62 @@ export async function loadImageBlock(
   if (localPath) {
     try {
       const info = await stat(localPath);
-      if (!info.isFile() || info.size <= 0 || info.size > maxBytes) {
-        return undefined;
+      if (!info.isFile()) {
+        const reason = 'local path is not a file';
+        warn(reason);
+        return { reason };
+      }
+      if (info.size <= 0) {
+        const reason = 'local image file is empty';
+        warn(reason);
+        return { reason };
+      }
+      if (info.size > maxBytes) {
+        const reason = `exceeded ${maxBytes} byte limit (${info.size} bytes)`;
+        warn(reason);
+        return { reason };
       }
       const data = await readFile(localPath);
-      if (data.byteLength <= 0 || data.byteLength > maxBytes) {
-        return undefined;
+      if (data.byteLength <= 0) {
+        const reason = 'local image file is empty';
+        warn(reason);
+        return { reason };
+      }
+      if (data.byteLength > maxBytes) {
+        const reason = `exceeded ${maxBytes} byte limit (${data.byteLength} bytes)`;
+        warn(reason);
+        return { reason };
       }
       const mediaType = normalizeImageMediaType(att.mediaType ?? att.mimeType ?? inferMediaTypeFromPath(localPath));
       return {
-        base64: data.toString('base64'),
-        mediaType,
+        image: {
+          base64: data.toString('base64'),
+          mediaType,
+        },
       };
-    } catch {
-      return undefined;
+    } catch (err) {
+      if (options.signal?.aborted) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const reason = `local read failed: ${msg}`;
+      warn(reason);
+      return { reason };
     }
   }
 
-  return undefined;
+  if (lastReason) {
+    warn(lastReason);
+    return { reason: lastReason };
+  }
+  const reason = 'no image source available';
+  warn(reason);
+  return { reason };
+}
+
+export async function loadImageBlock(
+  block: ImageBlock,
+  options: LoadImageOptions = {},
+): Promise<ResolvedImageData | undefined> {
+  return (await loadImageBlockWithReason(block, options)).image;
 }
 
 export async function resolveImageBlocks(
@@ -137,13 +222,18 @@ export async function resolveImageBlocks(
   return resolved;
 }
 
+export interface ResolvedImageSlot {
+  readonly image?: ResolvedImageData;
+  readonly reason?: string;
+}
+
 export async function resolveImageSlots(
   blocks: readonly ImageBlock[],
   options: LoadImageOptions = {},
-): Promise<Array<ResolvedImageData | undefined>> {
-  const resolved: Array<ResolvedImageData | undefined> = [];
+): Promise<ResolvedImageSlot[]> {
+  const resolved: ResolvedImageSlot[] = [];
   for (const block of blocks) {
-    resolved.push(await loadImageBlock(block, options));
+    resolved.push(await loadImageBlockWithReason(block, options));
   }
   return resolved;
 }
@@ -182,6 +272,7 @@ export async function buildMultimodalTurnInput(
 
   const parts: MultimodalPart[] = [];
   let loadedImageCount = 0;
+  let failedImageCount = 0;
 
   const pushText = (text: string) => {
     if (!text) return;
@@ -204,13 +295,14 @@ export async function buildMultimodalTurnInput(
         if (!rawBlock || typeof rawBlock !== 'object') continue;
         const block = rawBlock as KnownContentBlock;
         if (block.type === 'image') {
-          const loaded = await loadImageBlock(block, options);
-          if (loaded) {
-            parts.push({ type: 'image', image: loaded });
+          const loaded = await loadImageBlockWithReason(block, options);
+          if (loaded.image) {
+            parts.push({ type: 'image', image: loaded.image });
             loadedImageCount += 1;
             needsSep = false;
           } else {
-            const placeholder = formatImagePlaceholder(block);
+            if (loaded.reason) failedImageCount += 1;
+            const placeholder = formatImagePlaceholder(block, loaded.reason);
             pushText(needsSep ? `\n${placeholder}` : placeholder);
             needsSep = true;
           }
@@ -225,6 +317,14 @@ export async function buildMultimodalTurnInput(
     }
 
     if (loadedImageCount === 0) {
+      if (failedImageCount > 0) {
+        const renderedFallback = parts.map((p) => (p.type === 'text' ? p.text : '')).join('');
+        return {
+          hasImages: false,
+          fallbackText: renderedFallback,
+          parts: renderedFallback ? [{ type: 'text', text: renderedFallback }] : [],
+        };
+      }
       return {
         hasImages: false,
         fallbackText,
@@ -255,13 +355,14 @@ export async function buildMultimodalTurnInput(
         if (!rawBlock || typeof rawBlock !== 'object') continue;
         const block = rawBlock as KnownContentBlock;
         if (block.type === 'image') {
-          const loaded = await loadImageBlock(block, options);
-          if (loaded) {
-            parts.push({ type: 'image', image: loaded });
+          const loaded = await loadImageBlockWithReason(block, options);
+          if (loaded.image) {
+            parts.push({ type: 'image', image: loaded.image });
             loadedImageCount += 1;
             needsSep = false;
           } else {
-            const placeholder = formatImagePlaceholder(block);
+            if (loaded.reason) failedImageCount += 1;
+            const placeholder = formatImagePlaceholder(block, loaded.reason);
             pushText(needsSep ? `\n${placeholder}` : placeholder);
             needsSep = true;
           }
@@ -287,6 +388,14 @@ export async function buildMultimodalTurnInput(
   }
 
   if (loadedImageCount === 0) {
+    if (failedImageCount > 0) {
+      const renderedFallback = parts.map((p) => (p.type === 'text' ? p.text : '')).join('');
+      return {
+        hasImages: false,
+        fallbackText: renderedFallback,
+        parts: renderedFallback ? [{ type: 'text', text: renderedFallback }] : [],
+      };
+    }
     return {
       hasImages: false,
       fallbackText,
@@ -346,12 +455,12 @@ export async function buildTrailingHostContextParts(
       if (!rawBlock || typeof rawBlock !== 'object') continue;
       const block = rawBlock as KnownContentBlock;
       if (block.type === 'image') {
-        const loaded = await loadImageBlock(block, options);
-        if (loaded) {
-          parts.push({ type: 'image', image: loaded });
+        const loaded = await loadImageBlockWithReason(block, options);
+        if (loaded.image) {
+          parts.push({ type: 'image', image: loaded.image });
           needsSep = false;
         } else {
-          const placeholder = formatImagePlaceholder(block);
+          const placeholder = formatImagePlaceholder(block, loaded.reason);
           pushText(needsSep ? `\n${placeholder}` : placeholder);
           needsSep = true;
         }
@@ -442,12 +551,17 @@ function renderNonImageBlock(block: KnownContentBlock): string {
   }
 }
 
-export function formatImagePlaceholder(block: ImageBlock): string {
+export function formatImagePlaceholder(block: ImageBlock, reason?: string): string {
   const att = block.attachment;
   const name = att?.filename || att?.name || 'image';
   const path = att?.path || att?.filePath;
   const media = att?.mediaType || att?.mimeType;
-  const meta = [media, path ? `path=${path}` : undefined, block.offloaded ? 'offloaded' : undefined]
+  const meta = [
+    media,
+    path ? `path=${path}` : undefined,
+    block.offloaded ? 'offloaded' : undefined,
+    !block.offloaded && reason ? reason : undefined,
+  ]
     .filter(Boolean)
     .join(', ');
   return `[Image attachment: ${name}${meta ? ` (${meta})` : ''}]`;

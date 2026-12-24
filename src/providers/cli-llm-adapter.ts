@@ -536,6 +536,7 @@ export class CliProviderRegistry {
     const turnContext: DriverTurnContext = {
       sessionManager: this.sessionManager,
       logSession: (message) => this.options.log?.info?.(message),
+      logWarn: (message) => this.log.warn(message),
       ...(attachments ? { attachments } : {}),
       onClaudeRateLimit: (event) => {
         this.quotaService.recordClaudeRateLimitObservation(event);

@@ -9,7 +9,13 @@ import {
   buildMultimodalTurnInput,
   loadImageBlock,
   resolveImageBlocks,
+  resolveImageSlots,
 } from '../src/providers/image-loader.js';
+import {
+  parseToolResultMessage,
+  toCodexDynamicToolResponse,
+  toMcpToolResultPayload,
+} from '../src/providers/tool-result-format.js';
 
 const TINY_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -124,4 +130,114 @@ test('toResolvedModelInfo reflects probed image modality and default contextWind
     { supportsImageInput: true },
   );
   assert.deepEqual(textOnly.inputModalities, ['text']);
+});
+
+test('loadImageBlock short-circuits oversized readImageRequest without redundant fallbacks and reports reason', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-img-oversized-'));
+  const localFile = join(dir, 'huge.png');
+  const oversized = Buffer.alloc(1024, 1);
+  await writeFile(localFile, oversized);
+
+  try {
+    let readImageRequestCalls = 0;
+    let readImageCalls = 0;
+    const warnings: string[] = [];
+    const store: AttachmentStoreLike = {
+      async readImageRequest() {
+        readImageRequestCalls += 1;
+        return { data: oversized, mediaType: 'image/png' };
+      },
+      async readImage() {
+        readImageCalls += 1;
+        return { data: oversized, mediaType: 'image/png' };
+      },
+    };
+
+    const built = await buildMultimodalTurnInput(
+      [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Check:' },
+            {
+              type: 'image',
+              attachment: { attachmentId: 'att_huge', path: localFile, filename: 'huge.png', mediaType: 'image/png' },
+            } as ImageBlock,
+          ],
+        },
+      ],
+      {
+        attachments: store,
+        target: { width: 1024, height: 1024, maxBytes: 256 },
+        onWarn: (msg) => warnings.push(msg),
+      },
+    );
+
+    assert.equal(readImageRequestCalls, 1);
+    assert.equal(readImageCalls, 0, 'oversized readImageRequest must not fall through to readImage');
+    assert.equal(built.hasImages, false);
+    assert.match(built.fallbackText, /exceeded 256 byte limit \(1024 bytes\)/);
+    assert.ok(warnings.some((w) => w.includes('exceeded 256 byte limit')));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveImageSlots preserves failure reasons into Codex and MCP tool result placeholders and emits onWarn', async () => {
+  const warnings: string[] = [];
+  const store: AttachmentStoreLike = {
+    async readImageRequest(ref) {
+      if (ref.attachmentId === 'img_ok') {
+        return { data: new Uint8Array([1, 2, 3]), mediaType: 'image/png' };
+      }
+      if (ref.attachmentId === 'img_big') {
+        return { data: new Uint8Array(512), mediaType: 'image/png' };
+      }
+      throw new Error('storage offline');
+    },
+  };
+
+  const parsed = parseToolResultMessage({
+    role: 'tool',
+    source: { callId: 'call_slots' },
+    isError: false,
+    content: [
+      { type: 'text', text: 'Start' },
+      { type: 'image', attachment: { attachmentId: 'img_ok', filename: 'ok.png', mediaType: 'image/png' } },
+      { type: 'image', attachment: { attachmentId: 'img_big', filename: 'big.png', mediaType: 'image/png' } },
+      { type: 'image', attachment: { attachmentId: 'img_err', filename: 'err.png', mediaType: 'image/png' } },
+      { type: 'text', text: 'End' },
+    ],
+  });
+
+  const slots = await resolveImageSlots(parsed.images, {
+    attachments: store,
+    target: { width: 1024, height: 1024, maxBytes: 128 },
+    onWarn: (msg) => warnings.push(msg),
+  });
+
+  assert.ok(slots[0]?.image);
+  assert.equal(slots[1]?.image, undefined);
+  assert.match(slots[1]?.reason ?? '', /exceeded 128 byte limit \(512 bytes\)/);
+  assert.equal(slots[2]?.image, undefined);
+  assert.match(slots[2]?.reason ?? '', /storage offline/);
+
+  const codexResp = toCodexDynamicToolResponse(parsed, slots);
+  const codexText = codexResp.contentItems
+    .filter((i): i is Extract<typeof i, { type: 'inputText' }> => i.type === 'inputText')
+    .map((i) => i.text)
+    .join('\n');
+  assert.match(codexText, /\[Image attachment: big\.png \(image\/png, exceeded 128 byte limit \(512 bytes\)\)\]/);
+  assert.match(codexText, /\[Image attachment: err\.png \(image\/png, readImageRequest failed: storage offline\)\]/);
+
+  const mcpResp = toMcpToolResultPayload(parsed, slots);
+  const mcpText = mcpResp.content
+    .filter((c): c is Extract<typeof c, { type: 'text' }> => c.type === 'text')
+    .map((c) => c.text)
+    .join('\n');
+  assert.match(mcpText, /\[Image attachment: big\.png \(image\/png, exceeded 128 byte limit \(512 bytes\)\)\]/);
+  assert.match(mcpText, /\[Image attachment: err\.png \(image\/png, readImageRequest failed: storage offline\)\]/);
+
+  assert.ok(warnings.some((w) => w.includes('big.png') && w.includes('exceeded 128 byte limit')));
+  assert.ok(warnings.some((w) => w.includes('err.png') && w.includes('storage offline')));
 });

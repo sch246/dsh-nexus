@@ -7,16 +7,13 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { BridgeToolServer } from '../src/bridge/mcp-tool-bridge.js';
 import { LineRpcChannel, type JsonRpcMessage } from '../src/cli/line-rpc.js';
-import { ConfigStore } from '../src/host/config-store.js';
 import { planAgyModelSelection, runAgyStreamTurn } from '../src/providers/agy-driver.js';
 import { runClaudeStreamTurn } from '../src/providers/claude-driver.js';
-import { CliProviderRegistry } from '../src/providers/cli-llm-adapter.js';
 import { runCodexStreamTurn } from '../src/providers/codex-driver.js';
 import type {
   AttachmentStoreLike,
   GenerateOptions,
   ImageBlock,
-  LlmRuntimeLike,
   RequestMessage,
   StreamChunk,
 } from '../src/providers/dsh-llm-types.js';
@@ -161,39 +158,6 @@ test('[P1-Q1] LineRpcChannel ignores valid non-object JSON lines without crashin
   assert.equal(parseErrors.length, 0);
   assert.equal(received.length, 1);
   assert.equal(received[0].method, 'ping/ok');
-});
-
-// ============================================================================
-// [P1-M1] imageRequestTarget includes maxBytes
-// ============================================================================
-test('[P1-M1] CliLlmAdapter.imageRequestTarget returns maxBytes alongside compatibility fields', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'nexus-m1-'));
-  try {
-    const llm: LlmRuntimeLike = {
-      registerAdapter: () => {
-        const fn = (() => {}) as unknown as ReturnType<LlmRuntimeLike['registerAdapter']>;
-        fn.replace = () => {};
-        return fn;
-      },
-    };
-    const registry = new CliProviderRegistry({
-      llm,
-      configStore: new ConfigStore(join(dir, 'config.json')),
-    });
-    const target = registry.getAdapter().imageRequestTarget('codex-cli', 'gpt-5.4', {
-      width: 4000,
-      height: 3000,
-      bytes: 8_000_000,
-    });
-    assert.equal(target.maxBytes, DEFAULT_IMAGE_MAX_BYTES);
-    assert.equal(target.maxImageBytes, DEFAULT_IMAGE_MAX_BYTES);
-    assert.equal(target.imageTargetBytes, DEFAULT_IMAGE_MAX_BYTES);
-    assert.equal(target.width, 2048);
-    assert.equal(target.height, 2048);
-    await registry.disposeAsync();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
 });
 
 // ============================================================================

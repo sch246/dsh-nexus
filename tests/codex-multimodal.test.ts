@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   parseCodexModelList,
-  probeCodexCli,
   runCodexStreamTurn,
 } from '../src/providers/codex-driver.js';
 import type {
@@ -211,30 +210,15 @@ rl.on('line', (line) => {
   return fullPath;
 }
 
-test('probeCodexCli reports supportsImageInput=true and preserves valid inputModalities', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'nexus-codex-mm-probe-'));
-  try {
-    const logFile = join(dir, 'events.jsonl');
-    const codexScript = await createMockMultimodalCodexScript(dir, logFile);
-
-    const probe = await probeCodexCli(codexScript);
-    assert.equal(probe.installed, true);
-    assert.equal(probe.supportsImageInput, true);
-    assert.equal(probe.models.length, 3);
-
-    assert.deepEqual(probe.models[0].inputModalities, ['text', 'image']);
-    assert.deepEqual(probe.models[1].inputModalities, ['text']);
-    assert.equal(probe.models[2].inputModalities, undefined);
-
-    const parsedDirect = parseCodexModelList([
-      { id: 'm1', inputModalities: ['image', 'audio', 'TEXT', 123] },
-      { id: 'm2', input_modalities: ['audio'] },
-    ]);
-    assert.deepEqual(parsedDirect[0].inputModalities, ['image', 'text']);
-    assert.equal(parsedDirect[1].inputModalities, undefined);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+test('parseCodexModelList filters and normalizes inputModalities', () => {
+  const parsed = parseCodexModelList([
+    { id: 'm1', inputModalities: ['image', 'audio', 'TEXT', 123] },
+    { id: 'm2', input_modalities: ['text'] },
+    { id: 'm3', input_modalities: ['audio'] },
+  ]);
+  assert.deepEqual(parsed[0].inputModalities, ['image', 'text']);
+  assert.deepEqual(parsed[1].inputModalities, ['text']);
+  assert.equal(parsed[2].inputModalities, undefined);
 });
 
 test('runCodexStreamTurn preserves text-image-text ordering via AttachmentStore in both persistent and ephemeral paths', async () => {

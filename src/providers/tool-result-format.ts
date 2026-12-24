@@ -1,11 +1,19 @@
 import type { McpToolCallResultPayload, McpToolResultContent } from '../bridge/mcp-tool-bridge.js';
 import type { ImageBlock, KnownContentBlock, RequestMessage, ToolSchema } from './dsh-llm-types.js';
-import { formatImagePlaceholder, type MultimodalPart } from './image-loader.js';
+import { formatImagePlaceholder, type MultimodalPart, type ResolvedImageSlot } from './image-loader.js';
 import { getToolMessageCallId } from './prompt-serializer.js';
 
 export interface ResolvedImageData {
   readonly base64: string;
   readonly mediaType: string;
+}
+
+export type ResolvedImageInput = ResolvedImageData | ResolvedImageSlot | undefined;
+
+function unpackImageSlot(slot: ResolvedImageInput): ResolvedImageSlot {
+  if (!slot) return {};
+  if ('base64' in slot) return { image: slot };
+  return slot;
 }
 
 export type ParsedToolResultPart =
@@ -136,7 +144,7 @@ export function parseToolResultMessage(msg: RequestMessage): ParsedToolResultMes
 
 export function toCodexDynamicToolResponse(
   parsed: ParsedToolResultMessage,
-  resolvedImages: readonly (ResolvedImageData | undefined)[] = [],
+  resolvedImages: readonly ResolvedImageInput[] = [],
   trailingParts: readonly MultimodalPart[] = [],
 ): CodexDynamicToolResponse {
   const contentItems: CodexDynamicToolContentItem[] = [];
@@ -158,21 +166,22 @@ export function toCodexDynamicToolResponse(
         pushTextItem(part.text);
         continue;
       }
-      const img = resolvedImages[imageIdx++];
+      const { image: img, reason } = unpackImageSlot(resolvedImages[imageIdx++]);
       if (img) {
         contentItems.push({
           type: 'inputImage',
           imageUrl: `data:${img.mediaType};base64,${img.base64}`,
         });
       } else if (!part.block.offloaded) {
-        pushTextItem(formatImagePlaceholder(part.block));
+        pushTextItem(formatImagePlaceholder(part.block, reason));
       }
     }
   } else {
     if (parsed.text) {
       contentItems.push({ type: 'inputText', text: parsed.text });
     }
-    for (const img of resolvedImages) {
+    for (const slot of resolvedImages) {
+      const { image: img } = unpackImageSlot(slot);
       if (!img) continue;
       contentItems.push({
         type: 'inputImage',
@@ -208,7 +217,7 @@ export function toCodexDynamicToolResponse(
 
 export function toMcpToolResultPayload(
   parsed: ParsedToolResultMessage,
-  resolvedImages: readonly (ResolvedImageData | undefined)[] = [],
+  resolvedImages: readonly ResolvedImageInput[] = [],
   trailingParts: readonly MultimodalPart[] = [],
 ): McpToolCallResultPayload {
   const content: McpToolResultContent[] = [];
@@ -230,7 +239,7 @@ export function toMcpToolResultPayload(
         pushTextItem(part.text);
         continue;
       }
-      const img = resolvedImages[imageIdx++];
+      const { image: img, reason } = unpackImageSlot(resolvedImages[imageIdx++]);
       if (img) {
         content.push({
           type: 'image',
@@ -238,14 +247,15 @@ export function toMcpToolResultPayload(
           mimeType: img.mediaType,
         });
       } else if (!part.block.offloaded) {
-        pushTextItem(formatImagePlaceholder(part.block));
+        pushTextItem(formatImagePlaceholder(part.block, reason));
       }
     }
   } else {
     if (parsed.text) {
       content.push({ type: 'text', text: parsed.text });
     }
-    for (const img of resolvedImages) {
+    for (const slot of resolvedImages) {
+      const { image: img } = unpackImageSlot(slot);
       if (!img) continue;
       content.push({
         type: 'image',

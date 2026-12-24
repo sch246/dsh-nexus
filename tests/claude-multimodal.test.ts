@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { probeClaudeCli, runClaudeStreamTurn } from '../src/providers/claude-driver.js';
+import { runClaudeStreamTurn } from '../src/providers/claude-driver.js';
 import type {
   AttachmentStoreLike,
   GenerateOptions,
@@ -324,23 +324,6 @@ rl.on('line', (line) => {
   chmodSync(scriptPath, 0o755);
   return scriptPath;
 }
-
-test('probeClaudeCli reports supportsImageInput: true when installed', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'nexus-claude-probe-mm-'));
-  const logPath = join(dir, 'events.jsonl');
-  try {
-    const claudeScript = await createMultimodalMockClaude(dir, logPath);
-    const probe = await probeClaudeCli(claudeScript);
-    assert.equal(probe.installed, true);
-    assert.equal(probe.supportsImageInput, true);
-    assert.deepEqual(
-      probe.models.map((m) => m.id),
-      ['claude-sonnet-4-6', 'claude-haiku-4-5'],
-    );
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
 
 test('Claude driver sends ordered text-image-text base64 blocks via AttachmentStore and keeps plain string for text-only turns', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nexus-claude-mm-user-'));

@@ -14,7 +14,7 @@ import { serializeMessagesDelta } from './prompt-serializer.js';
 import {
   toMcpToolResultPayload,
   type ParsedToolResultMessage,
-  type ResolvedImageData,
+  type ResolvedImageInput,
 } from './tool-result-format.js';
 
 // AGY transcripts have shown truncation after 192,000 UTF-8 bytes. This is a
@@ -423,6 +423,7 @@ function buildPromptBlocksWithSystem(
 export interface OffloadPromptResult {
   readonly blocks: AgyOffloadPromptBlock[];
   readonly offloadedFiles: readonly OffloadFileRecord[];
+  readonly error?: string;
 }
 
 /**
@@ -626,15 +627,19 @@ export async function offloadAgyPromptIfNeeded(params: {
     }
 
     return { blocks: blocksToTrim, offloadedFiles };
-  } catch {
-    // Storage failure: degrade safely to the original blocks so agyInputError can fail cleanly.
-    return { blocks: initialBlocks, offloadedFiles };
+  } catch (err) {
+    if (params.imageLoadOptions?.signal?.aborted) throw err;
+    // Storage failure: degrade atomically to the original blocks with empty offloadedFiles
+    // so callers never report files that were not actually substituted into the prompt.
+    const message = err instanceof Error ? err.message : String(err);
+    return { blocks: initialBlocks, offloadedFiles: [], error: message };
   }
 }
 
 export interface OffloadToolResultOutcome {
   readonly payload: McpToolCallResultPayload;
   readonly offloadedFiles: readonly OffloadFileRecord[];
+  readonly error?: string;
 }
 
 /**
@@ -647,7 +652,7 @@ export interface OffloadToolResultOutcome {
  */
 export async function buildOffloadedMcpToolResult(params: {
   readonly parsed: ParsedToolResultMessage;
-  readonly images: readonly (ResolvedImageData | undefined)[];
+  readonly images: readonly ResolvedImageInput[];
   readonly trailingParts?: readonly MultimodalPart[];
   readonly catalogNotice?: string;
   readonly readTool?: FileReadToolInfo;
@@ -743,8 +748,9 @@ export async function buildOffloadedMcpToolResult(params: {
     ]);
 
     return { payload: nextPayload, offloadedFiles };
-  } catch {
-    return { payload: initialPayload, offloadedFiles };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { payload: initialPayload, offloadedFiles: [], error: message };
   }
 }
 

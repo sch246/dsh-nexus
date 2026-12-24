@@ -1,19 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runAgyStreamTurn } from '../src/providers/agy-driver.js';
 import {
   AGY_OFFLOAD_TRIGGER_BYTES,
   AGY_TEXT_LIMIT_BYTES,
+  buildOffloadedMcpToolResult,
   findFileReadTool,
   measureAgyTextBytes,
+  offloadAgyPromptIfNeeded,
   pruneOffloadDir,
   sliceUtf8Head,
   sliceUtf8Tail,
   writeOffloadText,
 } from '../src/providers/agy-offload.js';
+import { serializeMessagesDelta } from '../src/providers/prompt-serializer.js';
+import { parseToolResultMessage } from '../src/providers/tool-result-format.js';
 import { CliSessionManager } from '../src/providers/session-manager.js';
 import { StreamChunkChannel } from '../src/providers/stream-emitter.js';
 import type { AttachmentStoreLike, RequestMessage, StreamChunk, ToolSchema } from '../src/providers/dsh-llm-types.js';
@@ -300,6 +305,7 @@ test('AGY offloads oversized cold-start history to /tmp while keeping system pro
         { role: 'user', content: 'LATEST_USER_QUESTION: summarize the error at the end' },
       ];
       const ch = new StreamChunkChannel();
+      const sessionLogs: string[] = [];
       await runAgyStreamTurn(
         {
           provider: 'agy-cli',
@@ -313,10 +319,19 @@ test('AGY offloads oversized cold-start history to /tmp while keeping system pro
         '',
         10_000,
         ch,
-        { sessionManager: manager },
+        { sessionManager: manager, logSession: (msg) => sessionLogs.push(msg) },
       );
       const chunks = await drainChannel(ch);
       assert.match(collectText(chunks), /^ok:/);
+      assert.equal(
+        chunks.some((c) => c.type === 'reasoning-delta' && (c.text.includes('DSH-Nexus') || c.text.includes(offloadDir))),
+        false,
+        'offload diagnostics must not pollute model reasoning-delta stream',
+      );
+      assert.ok(
+        sessionLogs.some((l) => l.includes('"event":"agy.offloaded"') && l.includes(offloadDir)),
+        'offload event should be logged via logSession',
+      );
 
       const prompts = (await readEventLogs(logFile)).filter((e) => e.event === 'session/prompt');
       assert.equal(prompts.length, 1);
@@ -685,6 +700,185 @@ test('pruneOffloadDir enforces TTL, file count cap, total byte cap, and protects
     await assert.rejects(() => stat(f2.path));
     assert.ok((await stat(f3.path)).isFile());
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('offloadAgyPromptIfNeeded and buildOffloadedMcpToolResult stay atomic and expose error when 2nd write fails', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-agy-offload-atomic-'));
+  const offloadDir = join(dir, 'offload');
+  await mkdir(offloadDir, { recursive: true, mode: 0o700 });
+  try {
+    const readTool = findFileReadTool([READ_TOOL])!;
+
+    // 1. Prompt offload: step 1 (history) succeeds, step 2 (system) fails with EISDIR.
+    const hugeSystem = `SYS_BEGIN\n${'s'.repeat(12_000)}\nSYS_END`;
+    const sysShaPrefix = createHash('sha256').update(hugeSystem, 'utf8').digest('hex').slice(0, 16);
+    await mkdir(join(offloadDir, `agy-offload-system-${sysShaPrefix}.txt`));
+
+    const deltaMessages: RequestMessage[] = [
+      { role: 'user', content: `H1\n${'a'.repeat(6_000)}` },
+      { role: 'assistant', content: `H2\n${'b'.repeat(6_000)}` },
+      { role: 'user', content: 'short tail' },
+    ];
+    const initialBlocks = [
+      {
+        type: 'text' as const,
+        text: `[System Instructions]\n${hugeSystem}\n\n[Conversation]\n${serializeMessagesDelta(deltaMessages)}`,
+      },
+    ];
+    const promptRes = await offloadAgyPromptIfNeeded({
+      blocks: initialBlocks,
+      mode: 'cold',
+      deltaMessages,
+      systemPrompt: hugeSystem,
+      readTool,
+      storage: { baseDir: offloadDir, triggerBytes: 8_000 },
+    });
+    assert.deepEqual(promptRes.blocks, initialBlocks);
+    assert.deepEqual(promptRes.offloadedFiles, []);
+    assert.ok(promptRes.error, 'expected explicit error when 2nd offload file fails');
+
+    // 2. Tool result offload: step 1 (tool) succeeds, step 2 (trailing) fails with EISDIR.
+    const hugeTrailing = `TRAIL_BEGIN\n${'t'.repeat(12_000)}\nTRAIL_END`;
+    const trailShaPrefix = createHash('sha256').update(hugeTrailing, 'utf8').digest('hex').slice(0, 16);
+    await mkdir(join(offloadDir, `agy-offload-trailing-${trailShaPrefix}.txt`));
+
+    const parsed = parseToolResultMessage({
+      role: 'tool',
+      toolCallId: 'call_atomic',
+      content: `TOOL_BEGIN\n${'x'.repeat(12_000)}\nTOOL_END`,
+    });
+    const toolRes = await buildOffloadedMcpToolResult({
+      parsed,
+      images: [],
+      trailingParts: [{ type: 'text', text: hugeTrailing }],
+      readTool,
+      storage: { baseDir: offloadDir, triggerBytes: 8_000 },
+    });
+    assert.equal(toolRes.payload.content[0].type, 'text');
+    assert.match((toolRes.payload.content[0] as { type: 'text'; text: string }).text, /^TOOL_BEGIN/);
+    assert.deepEqual(toolRes.offloadedFiles, []);
+    assert.ok(toolRes.error, 'expected explicit error when trailing offload file fails');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('AGY preserves original RPC error on model rejection and logs thought_level fallback warning', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-agy-rpc-err-'));
+  const manager = new CliSessionManager();
+  try {
+    const script = `
+import { createInterface } from 'node:readline';
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 'sess-rpc-err',
+        configOptions: [
+          {
+            id: 'model',
+            category: 'model',
+            currentValue: 'gemini-3-flash',
+            options: [
+              { value: 'gemini-3-flash', name: 'Flash' },
+              { value: 'forbidden-model', name: 'Forbidden' },
+            ],
+          },
+          {
+            id: 'thought_level',
+            category: 'thought_level',
+            currentValue: 'low',
+            options: [
+              { value: 'low', name: 'Low' },
+              { value: 'high', name: 'High' },
+            ],
+          },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/set_config_option') {
+    if (msg.params?.configId === 'model' && msg.params?.value === 'forbidden-model') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32001, message: 'model quota tier locked' } });
+      return;
+    }
+    if (msg.params?.configId === 'thought_level' && msg.params?.value === 'high') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'thought_level unsupported on tier' } });
+      return;
+    }
+    send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [] } });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: msg.params?.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } },
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`;
+    const mock = await createMockScript(dir, 'mock-err.mjs', script);
+
+    // 1. Model rejection preserves RPC detail
+    const ch1 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'forbidden-model',
+        sessionId: 'rpc-err-1',
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+      mock,
+      '',
+      10_000,
+      ch1,
+      { sessionManager: manager },
+    );
+    const chunks1 = await drainChannel(ch1);
+    const finish1 = chunks1.at(-1);
+    assert.ok(finish1?.type === 'finish' && finish1.reason.kind === 'error');
+    assert.match(finish1.reason.failure.message, /model quota tier locked/);
+
+    // 2. thought_level failure emits observable warning
+    const warnings: string[] = [];
+    const ch2 = new StreamChunkChannel();
+    await runAgyStreamTurn(
+      {
+        provider: 'agy-cli',
+        model: 'gemini-3-flash',
+        reasoningEffort: 'high',
+        sessionId: 'rpc-err-2',
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+      mock,
+      '',
+      10_000,
+      ch2,
+      { sessionManager: manager, logWarn: (msg) => warnings.push(msg) },
+    );
+    const chunks2 = await drainChannel(ch2);
+    assert.equal(collectText(chunks2), 'ok');
+    assert.ok(
+      warnings.some((w) => w.includes('agy.thought_level_failed') && w.includes('thought_level unsupported on tier')),
+      `expected thought_level warning, got: ${JSON.stringify(warnings)}`,
+    );
+  } finally {
+    await manager.disposeAll();
     await rm(dir, { recursive: true, force: true });
   }
 });
